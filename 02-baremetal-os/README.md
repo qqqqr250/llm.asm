@@ -148,6 +148,25 @@ qm terminal 250
 
 *(Note: `--cpu host` is required so the VM exposes AVX2 + FMA, and `--balloon 0` ensures 2 GiB of contiguous guest RAM for the 649 MiB model plus the KV-cache pool, which grows on demand.)*
 
+### Option D: Install on the Internal Disk (Boot Without USB)
+
+The kernel is a read-only appliance that always runs from RAM — there is nothing to "install" in the OS itself. What you can install is the **boot payload** (GRUB EFI + kernel ELF + `.asmbin`) onto the disk's EFI System Partition, so the machine boots asm-llm OS directly with no USB stick:
+
+```bash
+make os                                   # build build/asm-llm-os.elf
+sudo make os-install MODEL=models/qwen3-0.6b-q8_0.asmbin DISK=/dev/sda
+# or directly: sudo scripts/install.sh build/asm-llm-os.elf models/qwen3-0.6b-q8_0.asmbin /dev/sda
+```
+
+Run this from any installed Linux on a UEFI machine. It needs `grub-efi-amd64-bin`, `dosfstools`, `gptfdisk` (or `fdisk`), `efibootmgr`. Behavior:
+
+- If the target disk already has a FAT ESP, the files are copied into it (`\boot\asm-llm-os.elf`, `\boot\model.asmbin`, `\EFI\asm-llm\grubx64.efi` + `grub.cfg`) without touching other partitions; otherwise one fresh GPT ESP partition is created (**the disk's old partition table is replaced after a typed confirmation**).
+- `KEEP_DATA=1` appends the new partition to the existing GPT instead of replacing it; `ESP=/dev/nvme0n1p1` forces a specific partition; `DISK_GB=500` sizes the partition smaller than the whole disk.
+- A firmware boot entry "asm-llm OS" is registered via `efibootmgr`; select it from the boot menu (e.g. F12) after reboot. Extra kernel options go through `CMDLINE='...'` exactly as with `make os-iso`.
+- For multi-GiB models that exceed the Multiboot 1 low-memory module limit, use the native UEFI loader path instead: build the disk image with `scripts/mkuefi.sh <model.asmbin> /tmp/disk.img` and write it to the target disk (`dd if=/tmp/disk.img of=/dev/sda bs=8M status=progress`); the `\LLM\...` layout on that image is what `BOOTX64.EFI` reads.
+
+To uninstall, delete the `\EFI\asm-llm`, `\boot` entries from the ESP and the NVRAM entry (`sudo efibootmgr --delete-bootnum --bootnum <XXXX>`), or just overwrite the partition table from your normal OS installer.
+
 ---
 
 ## Interactive Multi-Turn Chat & Kernel Cmdline
