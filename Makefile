@@ -154,7 +154,7 @@ TRAIN_OBJS := \
 	$(TRAIN_BUILD)/tui.o \
 	$(TRAIN_BUILD)/main.o
 
-.PHONY: all inference test-math test-q4 check os os-qwen35 os-check os-iso os-iso-dual os-run isa-check train train-check check-all export-check qwen3-8b-check pretok-check clean
+.PHONY: all inference test-math test-q4 check os os-qwen35 os-check os-iso os-iso-dual os-run os-install isa-check train train-check check-all export-check qwen3-8b-check pretok-check clean
 
 all: inference $(TEST) os train
 
@@ -258,6 +258,13 @@ os-check: $(OS_ELF)
 
 os-iso: $(OS_ELF)
 	bash scripts/mkiso.sh "$(OS_ELF)" "$(MODEL)" "$(OS_ISO)" '$(CMDLINE)'
+
+# Install onto an internal disk (UEFI + GRUB) so the machine boots without USB.
+#   sudo make os-install MODEL=models/qwen3-0.6b-q8_0.asmbin DISK=/dev/sda
+DISK ?=
+os-install: $(OS_ELF)
+	@test -n "$(DISK)" || { echo "usage: sudo make os-install MODEL=<model.asmbin> DISK=/dev/sdX [CMDLINE='...']" >&2; exit 2; }
+	bash scripts/install.sh "$(OS_ELF)" "$(MODEL)" "$(DISK)" '$(CMDLINE)'
 
 # Scan built binaries for instructions outside the selected baseline.
 #   AVX1=1: Phase 1 + Phase 2 binaries against the AVX1 (Sandy Bridge) profile
