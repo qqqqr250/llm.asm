@@ -112,6 +112,7 @@
 %define HDR_FLAGS2          168         ; u32, see HDR_FLAG2_*
 %define HDR_FLAG2_ATTN_OUT_GATE 1       ; full-attn q_proj also carries a sigmoid output gate
 %define HDR_FLAG2_NORMS_1PW_BAKED 2     ; exporter already stored (1+w) for zero-centered norms
+%define HDR_FLAG2_EXT_QUANT 4           ; DESC_QTYPES gives the weight type of slots 2..5 (else it is 0)
 ; 172 reserved. Chat-template token ids / sampling limit (all 0 for Qwen3 files -> asm falls back to TOK_* below):
 %define HDR_TOK_ENDOFTEXT   176
 %define HDR_TOK_IM_START    180
@@ -128,8 +129,10 @@
 
 %ifdef QWEN35
 ; --- Per-layer descriptor table (HDR_OFF_LAYER_TABLE, n_layers entries) ---
-%define DESC_STRIDE         136         ; u32 type, u32 reserved, 16 x u64 absolute file offsets
+%define DESC_STRIDE         136         ; u32 type, u32 qtypes, 16 x u64 absolute file offsets
 %define DESC_TYPE           0
+%define DESC_QTYPES         4           ; 2 bits per slot i at bit 2i (slots 2..5): 0 Q8_0, 1 Q4_0
+                                        ; (the matmul_set_wq4 type); 0 unless HDR_FLAG2_EXT_QUANT
 %define DESC_OFFS           8
 %define LAYER_TYPE_FULL_ATTN 0          ; Qwen3 full attention (only type the kernel runs)
 %define LAYER_TYPE_LINEAR_ATTN 1        ; Qwen3.5 gated DeltaNet
@@ -186,6 +189,11 @@
 %define WORKER_STACK_SIZE   65536
 %define MAX_PROMPT_TOKENS   8192
 %define MAX_GEN_TOKENS      8192
+; BPE starts with one token per byte: a piece of text longer than the room for
+; its tokens is merged in a buffer of its own (tokenizer.asm), of at most this
+; many slots: the longest argument Linux passes (MAX_ARG_STRLEN, 128 KiB)
+%define TOK_WORK_SLOTS      131072
+%define TOK_TOO_LONG        -1          ; tok_encode_bpe: the tokens do not fit
 
 ; --- Runtime Context Struct (g_ctx, CTX_SIZE bytes in .bss) ---
 %define CTX_MMAP_BASE       0

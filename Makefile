@@ -154,7 +154,7 @@ TRAIN_OBJS := \
 	$(TRAIN_BUILD)/tui.o \
 	$(TRAIN_BUILD)/main.o
 
-.PHONY: all inference test-math test-q4 check os os-qwen35 os-check os-iso os-iso-dual os-run isa-check train train-check check-all export-check qwen3-8b-check pretok-check clean
+.PHONY: all inference test-math test-q4 check os os-qwen35 os-check os-iso os-iso-dual os-run isa-check train train-check check-all export-check qwen3-8b-check pretok-check long-prompt-check clean
 
 all: inference $(TEST) os train
 
@@ -217,12 +217,14 @@ $(OS_BUILD)/%.o: $(P2_DIR)/%.asm $(P2_DIR)/os_constants.inc $(SHARED_DIR)/consta
 
 $(OS_BUILD)/fbcon.o: $(P2_DIR)/font8x8.inc
 
+$(OS_BUILD)/boot.o $(OS_BUILD)/kernel.o: $(P2_DIR)/uefi_handoff.inc
+
 $(OS_BUILD)/kernel.o: $(CHAT_SESSIONS_STAMP)
 
 $(OS_BUILD)/math.o: $(SHARED_DIR)/math.asm $(SHARED_DIR)/isa.inc $(SHARED_DIR)/sse2_compat.inc $(FAST_Q8_STAMP) | $(OS_BUILD)
 	$(NASM) $(OS_AFLAGS) $< -o $@
 
-$(OS_BUILD)/matmul.o: $(SHARED_DIR)/$(MATMUL_SRC).asm $(SHARED_DIR)/isa.inc $(FAST_Q8_STAMP) | $(OS_BUILD)
+$(OS_BUILD)/matmul.o: $(SHARED_DIR)/$(MATMUL_SRC).asm $(SHARED_DIR)/constants.inc $(SHARED_DIR)/isa.inc $(FAST_Q8_STAMP) | $(OS_BUILD)
 	$(NASM) $(OS_AFLAGS) $< -o $@
 
 $(OS_BUILD)/tokenizer.o: $(SHARED_DIR)/tokenizer.asm $(SHARED_DIR)/constants.inc | $(OS_BUILD)
@@ -234,7 +236,7 @@ $(OS_BUILD)/ctxshift.o: $(SHARED_DIR)/ctxshift.asm $(SHARED_DIR)/constants.inc $
 $(OS_BUILD)/usb2ps2.o: $(SHARED_DIR)/usb2ps2.asm | $(OS_BUILD)
 	$(NASM) $(OS_AFLAGS) $< -o $@
 
-$(OS_BUILD)/transformer.o: $(SHARED_DIR)/transformer.asm $(SHARED_DIR)/constants.inc $(SHARED_DIR)/sse2_compat.inc $(FAST_Q8_STAMP) | $(OS_BUILD)
+$(OS_BUILD)/transformer.o: $(SHARED_DIR)/transformer.asm $(SHARED_DIR)/constants.inc $(SHARED_DIR)/isa.inc $(SHARED_DIR)/sse2_compat.inc $(FAST_Q8_STAMP) | $(OS_BUILD)
 	$(NASM) $(OS_AFLAGS) $< -o $@
 
 $(OS_ELF64): $(OS_OBJS) $(P2_DIR)/linker.ld
@@ -328,6 +330,12 @@ export-check: $(TARGET) qwen3-8b-check
 # without it) and the default against plain BPE, on a fabricated model.
 pretok-check: $(TARGET)
 	python3 scripts/test_pretok.py $(TARGET)
+
+# Prompts of more than 8192 bytes (MAX_PROMPT_TOKENS) against a BPE in Python
+# on the model's merge table, with and without --pretok; prompts of more than
+# 8192 tokens refused. On a fabricated model.
+long-prompt-check: $(TARGET)
+	python3 scripts/test_long_prompt.py $(TARGET)
 
 clean:
 	rm -rf $(BUILD)
