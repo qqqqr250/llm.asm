@@ -193,6 +193,7 @@ str_useragent:      db "User-Agent: asm-llm-os/1.0", 13, 10, 0
 str_accept:         db "Accept: */*", 13, 10, 0
 str_connection:     db "Connection: close", 13, 10, 0
 str_crlf:           db 13, 10, 0
+str_comma:          db ", ", 0
 
 net_pci_ids:        dd 0x100E, 0x10D3, 0x100F, 0x1004, 0x153A, 0x15A3
                     dd 0x1533, 0x15B8, 0x15D8, 0x0D4E, 0
@@ -1692,7 +1693,7 @@ net_dhcp_input:
     mov     eax, [r12 + 16]
     mov     [rel dhcp_offered_ip], eax
     mov     byte [rel dhcp_state], 2
-    mov     eax, 3
+    mov     edi, 3
     call    net_dhcp_send
     jmp     .done
 .ack:
@@ -1750,7 +1751,7 @@ net_dhcp_acquire:
 .attempt:
     cmp     r12d, 3
     jae     .fallback
-    mov     eax, 1
+    mov     edi, 1
     call    net_dhcp_send
     call    net_now_ms
     lea     r13, [rax + 1200]
@@ -2449,8 +2450,14 @@ net_http_body:
 .notok:
     mov     byte [rel http_error], 1
 .ok:
-    cmp     dword [rel http_body_len], 262144
-    jae     .done
+    ; Never write more than the remaining body budget, whatever the caller says.
+    mov     eax, 262144
+    sub     eax, [rel http_body_len]
+    jbe     .done
+    cmp     ebx, eax
+    jbe     .have_len
+    mov     ebx, eax
+.have_len:
     mov     rdi, r12
     mov     esi, ebx
     call    console_write
@@ -2489,14 +2496,14 @@ net_http_rx:
     call    net_http_find_end
     test    eax, eax
     jz      .hdr_more
-    call    net_http_parse_status
+    mov     r15d, eax                   ; body offset = bytes through CRLFCRLF
+    call    net_http_parse_status       ; sets http_status; eax is NOT an offset
     mov     byte [rel http_hdr_done], 1
-    mov     r15d, eax
     mov     ecx, [rel http_hdr_len]
-    sub     ecx, eax
-    jz      .done
+    sub     ecx, r15d
+    jbe     .done                       ; no body (or bogus offset)
     lea     rdi, [rel net_http_hdr]
-    add     rdi, rax
+    add     rdi, r15
     mov     esi, ecx
     call    net_http_body
     jmp     .done
@@ -2777,9 +2784,13 @@ net_fetch:
 
     lea     rdi, [rel msg_net_http]
     call    console_write_cstr
-    mov     rdi, [rel http_status]
+    mov     edi, 1
+    mov     esi, [rel http_status]
     call    write_u64
-    mov     rdi, [rel http_body_len]
+    lea     rdi, [rel str_comma]
+    call    console_write_cstr
+    mov     edi, 1
+    mov     esi, [rel http_body_len]
     call    write_u64
     lea     rdi, [rel msg_net_bytes]
     call    console_write_cstr
