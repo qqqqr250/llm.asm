@@ -175,6 +175,7 @@ greater than one. In single-session builds `/new` is an alias for `/clear`.
 | `/status` | Print one versioned JSON readiness record with the active core count and live chat context usage |
 | `/bench` | Reset KV-cache and run built-in latency/throughput benchmark prompt |
 | `/clock` | Print TSC MHz vs effective frequency from APERF/MPERF (`0` / `n/a` when APERF does not increment, e.g. QEMU TCG) |
+| `/fetch http://host[:port]/path` | Plain-HTTP `GET` from the console over the polled Intel `e1000` NIC (PCI, ARP, IPv4, ICMP, DHCP, DNS, TCP, HTTP/1.0). The response body is printed to VGA/COM1. HTTPS/TLS is not supported. Requires QEMU `-nic user,model=e1000` or a real `e1000`/`e1000e` NIC; DHCP falls back to `10.0.2.15/24`, gw `10.0.2.2`, DNS `10.0.2.3`. |
 | `/turbo on`, `/turbo off` | Apply or park the performance policy (EIST/HWP or `PERF_CTL`). Turbo is on at boot. Bare `/turbo` prints the current clock. |
 | `/new` | Multi-session builds: allocate a fresh isolated session and switch to it. Single-session builds: same as `/clear` |
 | `/sessions` | List active sessions with their position and KV blocks, plus pool usage (multi-session builds only) |
@@ -183,6 +184,19 @@ greater than one. In single-session builds `/new` is an alias for `/clear`.
 | `/reboot` | Hard reset: `0xCF9 <- 0x02, 0x06, 0x0E` first, then 8042 pulse if present (skipped if port `0x64` reads `0xFF` or stays full), then triple fault. Serial markers: `rst:cf9`, `rst:kbc`, `rst:tf`. |
 | `Ctrl-R` or serial BREAK | Same hard reset, works at any time over COM1, including mid-prefill/mid-generation (polled once per token) |
 | `/help` | Show available console commands |
+
+### Console networking
+
+`/fetch` is an outbound, polling-only HTTP client. The kernel still runs with interrupts disabled, so every protocol step is a bounded `timer_ns` poll. `02-baremetal-os/net.asm` finds the NIC with PCI config mechanism #1, maps BAR0 uncacheable, initializes legacy 16-byte e1000 RX/TX descriptor rings, then implements:
+
+- ARP request/reply with a 16-entry neighbour cache
+- IPv4 with header checksums and ICMP echo replies
+- UDP with a DHCP client (DISCOVER/OFFER/REQUEST/ACK) and a QEMU-slirp static fallback
+- DNS A-record resolution through the DHCP-provided resolver
+- An active-open TCP client (SYN/SYN-ACK, in-order data, ACKs, FIN)
+- `GET` with `Host`, `User-Agent`, `Accept`, and `Connection: close`, streaming the body to VGA/COM1
+
+The stack is client-only and plain HTTP only: there is no TLS, and no listening socket. The NIC is initialized lazily on the first `/fetch`.
 
 ### Multiboot Kernel Cmdline Options
 

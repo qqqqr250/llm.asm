@@ -137,7 +137,8 @@ OS_OBJS := \
 	$(OS_BUILD)/tokenizer.o \
 	$(OS_BUILD)/transformer.o \
 	$(OS_BUILD)/ctxshift.o \
-	$(OS_BUILD)/usb2ps2.o
+	$(OS_BUILD)/usb2ps2.o \
+	$(OS_BUILD)/net.o
 
 # --- Phase 3: Pure x86-64 Mini-GPT Training & Inference Engine (32 KB ELF) ---
 P3_DIR       := 03-minigpt-train

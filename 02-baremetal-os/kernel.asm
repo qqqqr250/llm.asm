@@ -69,6 +69,7 @@ extern timer_ns
 extern qemu_shutdown
 extern machine_reboot
 extern check_reboot_key
+extern net_fetch
 
 extern mem_init
 extern g_heap_base
@@ -641,7 +642,7 @@ kernel_main:
     lea     rsi, [rel cmd_status]
     call    str_eq
     test    eax, eax
-    jz      .chk_more
+    jz      .chk_fetch
     mov     edi, 1
     lea     rsi, [rel msg_status]
     call    write_cstr
@@ -662,6 +663,26 @@ kernel_main:
     call    write_u64
     mov     edi, 1
     lea     rsi, [rel msg_status_end]
+    call    write_cstr
+    jmp     .repl_loop
+
+    ; /fetch <http-url> - plain-HTTP GET over the polled e1000 stack
+.chk_fetch:
+    mov     rdi, r12
+    lea     rsi, [rel cmd_fetch]
+    call    cmd_eq_or_args
+    test    eax, eax
+    jz      .chk_more
+    test    rdx, rdx
+    jz      .fetch_usage
+    mov     dil, VGA_ATTR_CYAN
+    call    vga_set_color
+    mov     rdi, rdx
+    call    net_fetch
+    jmp     .repl_loop
+.fetch_usage:
+    mov     edi, 1
+    lea     rsi, [rel msg_fetch_usage]
     call    write_cstr
     jmp     .repl_loop
 
@@ -2734,11 +2755,12 @@ ban_qwen35:     db "Qwen3.5-2B", 0
 
 msg_prompt_lbl: db "Prompt: ", 0
 %if MAX_CHAT_SESSIONS > 1
-msg_repl_help:  db "Chat: /new /sessions /use N /status /tokens /more /clear /think /nothink /bench /clock /turbo /halt /reboot /help", 10
+msg_repl_help:  db "Chat: /new /sessions /use N /status /tokens /more /clear /think /nothink /bench /clock /turbo /fetch URL /halt /reboot /help", 10
 %else
-msg_repl_help:  db "Interactive Bare-Metal Chat (/status, /tokens, /more, /clear, /new, /think, /nothink, /bench, /clock, /turbo, /halt, /reboot, /help)", 10
+msg_repl_help:  db "Interactive Bare-Metal Chat (/status, /tokens, /more, /clear, /new, /think, /nothink, /bench, /clock, /turbo, /fetch URL, /halt, /reboot, /help)", 10
 %endif
                 db "/clock reports TSC vs effective MHz;  /turbo on|off enables or parks turbo/HWP", 10
+                db "/fetch http://host[:port]/path downloads a page over the e1000 NIC (plain HTTP only)", 10
                 db "Ctrl-R or a serial BREAK reboots at any time, even mid-generation", 10, 0
 msg_repl_prompt: db 10, "asm-llm> ", 0
 msg_chat_cleared: db "[chat] history cleared (ctx=0/", 0
@@ -2835,6 +2857,8 @@ cmd_turbo_on:   db "on", 0
 cmd_turbo_off:  db "off", 0
 cmd_help:       db "/help", 0
 cmd_more:       db "/more", 0
+cmd_fetch:      db "/fetch", 0
+msg_fetch_usage: db "Usage: /fetch http://host[:port]/path", 10, 0
 
 key_prompt:       db "prompt", 0
 key_max_tokens:   db "max_tokens", 0
