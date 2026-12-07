@@ -176,7 +176,7 @@ greater than one. In single-session builds `/new` is an alias for `/clear`.
 | `/bench` | Reset KV-cache and run built-in latency/throughput benchmark prompt |
 | `/tlog`, `/tlog dump`, `/tlog wrap`, `/tlog nowrap`, `/tlog clear` | `TLOG=1` builds only. A bare `/tlog` shows the usage and the state; any other unrecognised `/tlog ...` line shows the usage. Token log of the current session: how many tokens it holds (of its capacity), how many were recorded and how many were not, and whether it overwrites when full; or print the kept token ids, oldest first, as one comma separated line; or switch overwriting on or off (all sessions); or `/tlog clear`, which shows what the log holds and asks for `/tlog clear yes`, which empties the current session's log (its counts and full-ring notices start again; other sessions are not touched). See `tlog=` |
 | `/clock` | Print TSC MHz vs effective frequency from APERF/MPERF (`0` / `n/a` when APERF does not increment, e.g. QEMU TCG) |
-| `/fetch http://host[:port]/path` | Plain-HTTP `GET` from the console over the polled Intel `e1000` NIC (PCI, ARP, IPv4, ICMP, DHCP, DNS, TCP, HTTP/1.0). The response body is printed to VGA/COM1. HTTPS/TLS is not supported. Requires QEMU `-nic user,model=e1000` or a real `e1000`/`e1000e` NIC; DHCP falls back to `10.0.2.15/24`, gw `10.0.2.2`, DNS `10.0.2.3`. |
+| `/fetch http[s]://host[:port]/path` | `GET` from the console over the polled Intel `e1000` NIC (PCI, ARP, IPv4, ICMP, DHCP, DNS, TCP, HTTP/1.0, and TLS 1.3 for `https://`). The response body is printed to VGA/COM1. HTTPS prints the leaf certificate's SHA-256 fingerprint and verifies the server `Finished`, but does **not** validate the certificate chain or signatures, so compare the fingerprint out of band before trusting a response. Requires QEMU `-nic user,model=e1000` or a real `e1000`/`e1000e` NIC; DHCP falls back to `10.0.2.15/24`, gw `10.0.2.2`, DNS `10.0.2.3`. |
 | `/turbo on`, `/turbo off` | Apply or park the performance policy (EIST/HWP or `PERF_CTL`). Turbo is on at boot. Bare `/turbo` prints the current clock. |
 | `/new` | Multi-session builds: allocate a fresh isolated session and switch to it. Single-session builds: same as `/clear` |
 | `/sessions` | List active sessions with their position and KV blocks, plus pool usage (multi-session builds only) |
@@ -188,7 +188,7 @@ greater than one. In single-session builds `/new` is an alias for `/clear`.
 
 ### Console networking
 
-`/fetch` is an outbound, polling-only HTTP client. The kernel still runs with interrupts disabled, so every protocol step is a bounded `timer_ns` poll. `02-baremetal-os/net.asm` finds the NIC with PCI config mechanism #1, maps BAR0 uncacheable, initializes legacy 16-byte e1000 RX/TX descriptor rings, then implements:
+`/fetch` is an outbound, polling-only HTTP/HTTPS client. The kernel still runs with interrupts disabled, so every protocol step is a bounded `timer_ns` poll. `02-baremetal-os/net.asm` finds the NIC with PCI config mechanism #1, maps BAR0 uncacheable, initializes legacy 16-byte e1000 RX/TX descriptor rings, then implements:
 
 - ARP request/reply with a 16-entry neighbour cache
 - IPv4 with header checksums and ICMP echo replies
@@ -196,8 +196,11 @@ greater than one. In single-session builds `/new` is an alias for `/clear`.
 - DNS A-record resolution through the DHCP-provided resolver
 - An active-open TCP client (SYN/SYN-ACK, in-order data, ACKs, FIN)
 - `GET` with `Host`, `User-Agent`, `Accept`, and `Connection: close`, streaming the body to VGA/COM1
+- `https://` via a TLS 1.3 client (`tls.asm`, with `crypto.asm` and `x25519.asm`)
 
-The stack is client-only and plain HTTP only: there is no TLS, and no listening socket. The NIC is initialized lazily on the first `/fetch`.
+The TLS client offers only `TLS_AES_128_GCM_SHA256` with an X25519 key share (no HelloRetryRequest), derives the RFC 8446 key schedule from SHA-256/HMAC/HKDF, checks the server `Finished`, and prints the SHA-256 fingerprint of the leaf certificate. It deliberately does **not** validate certificate chains or signatures: the handshake authenticates the peer only if you compare that fingerprint against a trusted value. TLS 1.2 and older, session resumption, client certificates, and post-handshake authentication are not implemented.
+
+The stack is client-only: one active TCP connection, no listening socket. The NIC is initialized lazily on the first `/fetch`.
 
 ### Multiboot Kernel Cmdline Options
 

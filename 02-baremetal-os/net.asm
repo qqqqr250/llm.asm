@@ -23,8 +23,20 @@ extern console_write_cstr
 extern console_putc
 extern write_u64
 
+extern tls_connect
+extern tls_write
+extern tls_close
+extern tls_rx_feed
+extern tls_active
+
 global net_fetch
 global net_init
+global net_print_info
+global net_tcp_send_data
+global net_http_rx
+global net_poll_once
+global net_now_ms
+global tcp_done
 
 ; --- Intel e1000 registers (BAR0) ---
 %define E1000_CTRL      0x0000
@@ -48,11 +60,23 @@ global net_init
 %define E1000_MTA       0x5200
 %define E1000_RAL0      0x5400
 %define E1000_RAH0      0x5404
+%define E1000_EERD      0x0014          ; NVM/EEPROM read (e1000 and e1000e)
+%define E1000_CTRL_EXT  0x0018
 
 %define E1000_CTRL_RST  0x04000000
 %define E1000_CTRL_SLU  0x00000040
 %define E1000_CTRL_ASDE 0x00000020
+%define E1000_CTRL_FRCSPD 0x00000800
+%define E1000_CTRL_FRCDPX 0x00001000
 %define E1000_STATUS_LU 0x00000002
+%define E1000_STATUS_FD 0x00000001
+%define E1000_STATUS_SPEED_MASK 0x000000C0
+%define E1000_STATUS_SPEED_SHIFT 6
+
+%define E1000_EERD_START 0x00000001
+%define E1000_EERD_DONE  0x00000010
+%define E1000_EERD_ADDR_SHIFT 8
+%define E1000_EERD_DATA_SHIFT 16
 %define E1000_DESC_DD   0x01
 %define E1000_RXD_EOP   0x02
 %define E1000_TXD_CMD   0x0B            ; EOP | IFCS | RS
@@ -90,6 +114,9 @@ section .bss
 alignb 16
 net_ready:          resb 1
 net_link_up:        resb 1
+net_pci_id:         resd 1
+net_link_speed:     resd 1
+net_link_fd:        resd 1
 net_pci_bus:        resd 1
 net_pci_dev:        resd 1
 net_pci_func:       resd 1
@@ -97,6 +124,7 @@ net_rx_cur:         resd 1
 net_tx_cur:         resd 1
 net_ip_id:          resw 1
 net_mac:            resb 8
+net_mac_presave:    resb 8
 net_ip:             resd 1
 net_mask:           resd 1
 net_gw:             resd 1
@@ -128,6 +156,7 @@ net_url_path:       resb 256
 ; --- ARP/DHCP/DNS/TCP/HTTP state ---
 net_dest_ip:        resd 1
 net_url_port:       resw 1
+net_https:          resb 1
 
 dhcp_xid:           resd 1
 dhcp_state:         resb 1
@@ -156,6 +185,8 @@ tcp_rcv_nxt:        resd 1
 http_hdr_len:       resd 1
 http_status:        resd 1
 http_body_len:      resd 1
+http_content_len:   resd 1
+http_last_ms:       resq 1
 http_hdr_done:      resb 1
 http_error:         resb 1
 http_done:          resb 1
@@ -177,14 +208,28 @@ msg_net_static:     db "[net] DHCP timeout: static 10.0.2.15/24 gw 10.0.2.2 dns 
 msg_net_conn:       db "[net] TCP connected", 10, 0
 msg_net_http:       db 10, "[net] HTTP ", 0
 msg_net_bytes:      db " bytes", 10, 0
-msg_net_err_url:    db "[net] usage: /fetch http://host[:port]/path", 10, 0
-msg_net_err_tls:    db "[net] HTTPS/TLS is not supported; use http://", 10, 0
+msg_net_err_url:    db "[net] usage: /fetch http[s]://host[:port]/path", 10, 0
+msg_net_err_tls:    db "[net] TLS handshake failed", 10, 0
 msg_net_err_nic:    db "[net] NIC init failed", 10, 0
 msg_net_err_dns:    db "[net] DNS resolution failed", 10, 0
 msg_net_err_conn:   db "[net] TCP connect failed", 10, 0
 msg_net_err_send:   db "[net] TCP send failed", 10, 0
 msg_net_err_timeout: db "[net] response timed out", 10, 0
 msg_net_err_http:   db "[net] request failed", 10, 0
+msg_net_nolink:     db "[net] link down (no carrier)", 10, 0
+
+; /net diagnostics
+msg_net_info:       db 10, "[net] Intel NIC dev ", 0
+msg_net_link:       db " link ", 0
+msg_net_mb:         db "Mb/s", 0
+msg_net_fd:         db " full-duplex", 10, 0
+msg_net_hd:         db " half-duplex", 10, 0
+msg_net_mac:        db "[net] MAC ", 0
+msg_net_ipv4:       db "[net] IPv4 ", 0
+msg_net_slash:      db "/", 0
+msg_net_gw:         db " gw ", 0
+msg_net_dns:        db " dns ", 0
+str_colon:          db ":", 0
 
 str_get:            db "GET ", 0
 str_http10:         db " HTTP/1.0", 13, 10, 0
@@ -193,6 +238,7 @@ str_useragent:      db "User-Agent: asm-llm-os/1.0", 13, 10, 0
 str_accept:         db "Accept: */*", 13, 10, 0
 str_connection:     db "Connection: close", 13, 10, 0
 str_crlf:           db 13, 10, 0
+str_clen:           db "content-length:", 0
 str_comma:          db ", ", 0
 
 net_pci_ids:        dd 0x100E, 0x10D3, 0x100F, 0x1004, 0x153A, 0x15A3
@@ -464,6 +510,9 @@ net_pci_find_e1000:
     mov     [rel net_pci_bus], r12d
     mov     [rel net_pci_dev], r13d
     mov     [rel net_pci_func], r14d
+    mov     eax, ebx
+    shr     eax, 16
+    mov     [rel net_pci_id], eax
 
     mov     edi, r12d
     mov     esi, r13d
@@ -599,6 +648,101 @@ net_map_uc:
 ; e1000 driver
 ; ============================================================================
 
+; int net_mac_valid(rdi=6-byte MAC) -> eax 1/0
+; Rejects the all-zero and broadcast addresses and group (multicast) bits that
+; uninitialised or half-reset parts tend to expose in RAL/RAH.
+net_mac_valid:
+    mov     rax, [rdi]
+    mov     rdx, 0x0000FFFFFFFFFFFF
+    and     rax, rdx
+    test    rax, rax
+    jz      .no
+    mov     rcx, 0x0000FFFFFFFFFFFF
+    cmp     rax, rcx
+    je      .no
+    test    byte [rdi], 1
+    jnz     .no
+    mov     eax, 1
+    ret
+.no:
+    xor     eax, eax
+    ret
+
+; int net_eeprom_read(edi=word index) -> eax 0..0xFFFF, or -1 on timeout
+; EERD is present on the 8254x (e1000) and on e1000e/igb parts, so this also
+; recovers the factory MAC on real hardware whose RAL/RAH are not loaded yet.
+net_eeprom_read:
+    push    rbx
+    push    r12
+    push    r13
+    mov     r12, [rel net_bar0]
+    test    r12, r12
+    jz      .bad
+    mov     r13d, edi
+    shl     r13d, E1000_EERD_ADDR_SHIFT
+    or      r13d, E1000_EERD_START
+    mov     [r12 + E1000_EERD], r13d
+    mov     ebx, 200000
+.wait:
+    mov     eax, [r12 + E1000_EERD]
+    test    eax, E1000_EERD_DONE
+    jnz     .done
+    pause
+    dec     ebx
+    jnz     .wait
+.bad:
+    mov     eax, -1
+    jmp     .out
+.done:
+    shr     eax, E1000_EERD_DATA_SHIFT
+    and     eax, 0xFFFF
+.out:
+    pop     r13
+    pop     r12
+    pop     rbx
+    ret
+
+; int net_mac_from_eeprom(void) -> eax 1/0 ; writes net_mac only on success
+net_mac_from_eeprom:
+    push    rbx
+    push    r12
+    xor     edi, edi
+    call    net_eeprom_read
+    test    eax, eax
+    js      .no
+    cmp     eax, 0xFFFF
+    je      .no
+    mov     ebx, eax
+    mov     edi, 1
+    call    net_eeprom_read
+    test    eax, eax
+    js      .no
+    cmp     eax, 0xFFFF
+    je      .no
+    shl     eax, 16
+    or      ebx, eax
+    mov     edi, 2
+    call    net_eeprom_read
+    test    eax, eax
+    js      .no
+    cmp     eax, 0xFFFF
+    je      .no
+    mov     r12d, eax
+    mov     [rel net_mac], ebx
+    mov     [rel net_mac + 4], r12w
+    lea     rdi, [rel net_mac]
+    call    net_mac_valid
+    test    eax, eax
+    jz      .no
+    mov     eax, 1
+    jmp     .out
+.no:
+    xor     eax, eax
+.out:
+    pop     r12
+    pop     rbx
+    ret
+
 ; int net_nic_init(void) -> eax 1/0
 net_nic_init:
     push    rbx
@@ -613,9 +757,9 @@ net_nic_init:
 
     ; Save pre-reset MAC (some firmware leaves it in RAL/RAH)
     mov     eax, [r14 + E1000_RAL0]
-    mov     [rel net_mac], eax
+    mov     [rel net_mac_presave], eax
     mov     eax, [r14 + E1000_RAH0]
-    mov     [rel net_mac + 4], ax
+    mov     [rel net_mac_presave + 4], ax
 
     ; Mask interrupts, clear pending
     mov     dword [r14 + E1000_IMC], 0xFFFFFFFF
@@ -649,21 +793,29 @@ net_nic_init:
     mov     edi, 2000
     call    pit_delay_us
 
-    ; Resolve MAC
+    ; Resolve MAC: post-reset RAL/RAH, pre-reset save, NVM/EEPROM, then a fallback.
     mov     eax, [r14 + E1000_RAL0]
-    mov     edx, [r14 + E1000_RAH0]
-    and     edx, 0xFFFF
-    mov     ecx, eax
-    or      ecx, edx
-    jz      .mac_saved
     mov     [rel net_mac], eax
-    mov     [rel net_mac + 4], dx
+    mov     eax, [r14 + E1000_RAH0]
+    mov     [rel net_mac + 4], ax
+    lea     rdi, [rel net_mac]
+    call    net_mac_valid
+    test    eax, eax
+    jnz     .mac_done
+
+    lea     rdi, [rel net_mac_presave]
+    call    net_mac_valid
+    test    eax, eax
+    jz      .mac_eeprom
+    mov     eax, [rel net_mac_presave]
+    mov     [rel net_mac], eax
+    mov     eax, [rel net_mac_presave + 4]
+    mov     [rel net_mac + 4], ax
     jmp     .mac_done
-.mac_saved:
-    mov     eax, [rel net_mac]
-    mov     ecx, eax
-    mov     ax, [rel net_mac + 4]
-    or      ecx, eax
+
+.mac_eeprom:
+    call    net_mac_from_eeprom
+    test    eax, eax
     jnz     .mac_done
     mov     dword [rel net_mac], 0x12005452
     mov     word [rel net_mac + 4], 0x5634
@@ -735,15 +887,45 @@ net_nic_init:
     ; Enable RX last
     mov     dword [r14 + E1000_RCTL], E1000_RCTL_VAL
 
-    ; Wait for link (do not fail if the PHY is slow)
-    mov     ecx, 200000
+    ; Wait for link (e1000e PHYs can take a second or two to come up)
+    call    net_now_ms
+    lea     r15, [rax + 3000]
 .wait_link:
-    test    dword [r14 + E1000_STATUS], E1000_STATUS_LU
-    jnz     .link_ok
-    pause
-    dec     ecx
-    jnz     .wait_link
-.link_ok:
+    mov     eax, [r14 + E1000_STATUS]
+    test    eax, E1000_STATUS_LU
+    jnz     .link_up
+    call    net_now_ms
+    cmp     rax, r15
+    jae     .link_down
+    mov     edi, 2000
+    call    pit_delay_us
+    jmp     .wait_link
+.link_up:
+    mov     byte [rel net_link_up], 1
+    mov     ecx, eax
+    and     ecx, E1000_STATUS_SPEED_MASK
+    shr     ecx, E1000_STATUS_SPEED_SHIFT
+    mov     edx, 10
+    test    ecx, ecx
+    jz      .sp_done
+    mov     edx, 100
+    cmp     ecx, 1
+    je      .sp_done
+    mov     edx, 1000
+.sp_done:
+    mov     [rel net_link_speed], edx
+    xor     edx, edx
+    test    eax, E1000_STATUS_FD
+    setnz   dl
+    mov     [rel net_link_fd], edx
+    jmp     .link_done
+.link_down:
+    mov     byte [rel net_link_up], 0
+    mov     dword [rel net_link_speed], 0
+    mov     dword [rel net_link_fd], 0
+    lea     rdi, [rel msg_net_nolink]
+    call    console_write_cstr
+.link_done:
     mov     eax, 1
     jmp     .done
 .fail:
@@ -2197,7 +2379,13 @@ net_tcp_input:
     jz      .check_fin
     mov     rdi, r10
     mov     esi, r13d
+    cmp     byte [rel tls_active], 0
+    je      .plain_rx
+    call    tls_rx_feed
+    jmp     .rx_done
+.plain_rx:
     call    net_http_rx
+.rx_done:
     add     dword [rel tcp_rcv_nxt], r13d
     mov     edi, TF_ACK
     mov     esi, [rel tcp_snd_nxt]
@@ -2360,6 +2548,10 @@ net_tcp_send_data:
 net_tcp_close:
     cmp     byte [rel tcp_state], 2
     jne     .done
+    cmp     byte [rel tls_active], 0
+    je      .no_tls
+    call    tls_close
+.no_tls:
     mov     edi, (TF_FIN | TF_ACK)
     mov     esi, [rel tcp_snd_nxt]
     mov     edx, [rel tcp_rcv_nxt]
@@ -2462,7 +2654,83 @@ net_http_body:
     mov     esi, ebx
     call    console_write
     add     dword [rel http_body_len], ebx
+    call    net_now_ms
+    mov     [rel http_last_ms], rax
+    mov     eax, [rel http_content_len]
+    test    eax, eax
+    js      .done                   ; no Content-Length: wait for connection close
+    cmp     [rel http_body_len], eax
+    jb      .done
+    mov     byte [rel http_done], 1
 .done:
+    pop     r12
+    pop     rbx
+    ret
+
+; int net_http_clen(void) -> eax Content-Length value, or -1 if absent
+net_http_clen:
+    push    rbx
+    push    r12
+    push    r13
+    push    r14
+    lea     r12, [rel net_http_hdr]
+    mov     r13d, [rel http_hdr_len]
+    xor     r14d, r14d
+.scan:
+    mov     eax, r13d
+    sub     eax, 17                 ; need "\ncontent-length:" + a digit
+    cmp     eax, r14d
+    jb      .none
+    cmp     byte [r12 + r14], 10
+    jne     .next
+    lea     rbx, [r12 + r14 + 1]
+    lea     rdi, [rel str_clen]
+    mov     rsi, rbx
+    mov     ecx, 15
+.cmp:
+    mov     al, [rsi]
+    or      al, 0x20
+    cmp     al, [rdi]
+    jne     .next
+    inc     rsi
+    inc     rdi
+    dec     ecx
+    jnz     .cmp
+    add     rbx, 15                 ; skip "content-length:"
+.skip_ws:
+    cmp     byte [rbx], ' '
+    je      .adv
+    cmp     byte [rbx], 9
+    jne     .digits
+.adv:
+    inc     rbx
+    jmp     .skip_ws
+.digits:
+    xor     eax, eax
+    xor     ecx, ecx
+.dlp:
+    movzx   edx, byte [rbx]
+    sub     edx, '0'
+    cmp     edx, 9
+    ja      .ddone
+    imul    eax, eax, 10
+    add     eax, edx
+    inc     rbx
+    inc     ecx
+    cmp     ecx, 9
+    jb      .dlp
+.ddone:
+    test    ecx, ecx
+    jz      .none
+    jmp     .out
+.next:
+    inc     r14d
+    jmp     .scan
+.none:
+    mov     eax, -1
+.out:
+    pop     r14
+    pop     r13
     pop     r12
     pop     rbx
     ret
@@ -2498,6 +2766,8 @@ net_http_rx:
     jz      .hdr_more
     mov     r15d, eax                   ; body offset = bytes through CRLFCRLF
     call    net_http_parse_status       ; sets http_status; eax is NOT an offset
+    call    net_http_clen
+    mov     [rel http_content_len], eax
     mov     byte [rel http_hdr_done], 1
     mov     ecx, [rel http_hdr_len]
     sub     ecx, r15d
@@ -2616,14 +2886,25 @@ net_fetch:
     push    r15
 
     mov     r12, rdi
+    mov     byte [rel net_https], 0
+    mov     byte [rel tls_active], 0
 
     cmp     dword [r12], 0x70747468        ; "http"
     jne     .err_url
     cmp     byte [r12 + 4], 's'
-    je      .err_tls
+    jne     .scheme_http
+    mov     byte [rel net_https], 1
+    cmp     byte [r12 + 5], ':'
+    jne     .err_url
+    cmp     word [r12 + 6], 0x2F2F        ; "//"
+    jne     .err_url
+    add     r12, 8
+    jmp     .scheme_done
+.scheme_http:
     cmp     word [r12 + 5], 0x2F2F        ; "//"
     jne     .err_url
     add     r12, 7
+.scheme_done:
 
     mov     r13, r12
     xor     ecx, ecx
@@ -2648,6 +2929,10 @@ net_fetch:
     add     r13, r14
 
     mov     word [rel net_url_port], 80
+    cmp     byte [rel net_https], 0
+    je      .port_default_done
+    mov     word [rel net_url_port], 443
+.port_default_done:
     mov     al, [r13]
     cmp     al, ':'
     je      .port
@@ -2724,8 +3009,17 @@ net_fetch:
     mov     dword [rel http_hdr_len], 0
     mov     dword [rel http_status], 0
     mov     dword [rel http_body_len], 0
+    mov     dword [rel http_content_len], -1
     mov     byte [rel http_error], 0
     mov     byte [rel http_done], 0
+
+    cmp     byte [rel net_https], 0
+    je      .no_tls_hs
+    lea     rdi, [rel net_url_host]
+    call    tls_connect
+    test    eax, eax
+    js      .err_tls
+.no_tls_hs:
 
     lea     rdi, [rel net_http_req]
     lea     rsi, [rel str_get]
@@ -2756,7 +3050,13 @@ net_fetch:
 
     lea     rdi, [rel net_http_req]
     mov     esi, r15d
+    cmp     byte [rel net_https], 0
+    je      .send_plain_req
+    call    tls_write
+    jmp     .sent_req
+.send_plain_req:
     call    net_tcp_send_data
+.sent_req:
     test    eax, eax
     js      .err_send
 
@@ -2766,6 +3066,17 @@ net_fetch:
     call    net_poll_once
     cmp     byte [rel tcp_done], 0
     jne     .resp_done
+    cmp     byte [rel http_done], 0
+    jne     .resp_done
+    ; Body without Content-Length: finish after 2 s of silence.
+    cmp     dword [rel http_body_len], 0
+    je      .no_idle
+    call    net_now_ms
+    mov     rcx, [rel http_last_ms]
+    add     rcx, 2000
+    cmp     rax, rcx
+    jae     .resp_done
+.no_idle:
     call    net_now_ms
     cmp     rax, r14
     jae     .timeout
@@ -2844,6 +3155,183 @@ net_fetch:
 .done:
     pop     r15
     pop     r14
+    pop     r13
+    pop     r12
+    pop     rbx
+    ret
+
+; ============================================================================
+; /net diagnostics
+; ============================================================================
+
+; void net_put_hex8(edi=value)
+net_put_hex8:
+    push    rbx
+    push    r12
+    mov     ebx, edi
+    mov     r12d, 4
+.lp:
+    mov     ecx, r12d
+    mov     eax, ebx
+    shr     eax, cl
+    and     eax, 0x0F
+    cmp     eax, 10
+    jb      .dig
+    add     eax, 'a' - 10
+    jmp     .emit
+.dig:
+    add     eax, '0'
+.emit:
+    mov     edi, eax
+    call    console_putc
+    sub     r12d, 4
+    jns     .lp
+    pop     r12
+    pop     rbx
+    ret
+
+; void net_put_hex16(edi=value)
+net_put_hex16:
+    push    rbx
+    push    r12
+    mov     ebx, edi
+    mov     r12d, 12
+.lp:
+    mov     ecx, r12d
+    mov     eax, ebx
+    shr     eax, cl
+    and     eax, 0x0F
+    cmp     eax, 10
+    jb      .dig
+    add     eax, 'a' - 10
+    jmp     .emit
+.dig:
+    add     eax, '0'
+.emit:
+    mov     edi, eax
+    call    console_putc
+    sub     r12d, 4
+    jns     .lp
+    pop     r12
+    pop     rbx
+    ret
+
+; void net_put_ip(rdi=4-byte address)
+net_put_ip:
+    push    rbx
+    push    r12
+    mov     r12, rdi
+    xor     ebx, ebx
+.lp:
+    movzx   esi, byte [r12 + rbx]
+    mov     edi, 1
+    call    write_u64
+    inc     ebx
+    cmp     ebx, 4
+    jae     .done
+    mov     edi, '.'
+    call    console_putc
+    jmp     .lp
+.done:
+    pop     r12
+    pop     rbx
+    ret
+
+; void net_print_info(void)
+net_print_info:
+    push    rbx
+    push    r12
+    push    r13
+    call    net_init
+    test    eax, eax
+    jz      .done
+
+    ; Bring up IPv4 on demand so /net shows a usable configuration.
+    cmp     byte [rel net_link_up], 0
+    je      .no_dhcp
+    cmp     dword [rel net_ip], 0
+    jne     .no_dhcp
+    call    net_dhcp_acquire
+.no_dhcp:
+
+    lea     rdi, [rel msg_net_info]
+    call    console_write_cstr
+    mov     edi, [rel net_pci_id]
+    call    net_put_hex16
+
+    cmp     byte [rel net_link_up], 0
+    je      .no_link
+    lea     rdi, [rel msg_net_link]
+    call    console_write_cstr
+    mov     edi, 1
+    mov     esi, [rel net_link_speed]
+    call    write_u64
+    lea     rdi, [rel msg_net_mb]
+    call    console_write_cstr
+    cmp     dword [rel net_link_fd], 0
+    je      .half
+    lea     rdi, [rel msg_net_fd]
+    call    console_write_cstr
+    jmp     .link_done
+.half:
+    lea     rdi, [rel msg_net_hd]
+    call    console_write_cstr
+    jmp     .link_done
+.no_link:
+    lea     rdi, [rel msg_net_nolink]
+    call    console_write_cstr
+.link_done:
+
+    lea     rdi, [rel msg_net_mac]
+    call    console_write_cstr
+    lea     r13, [rel net_mac]
+    xor     ebx, ebx
+.mac_loop:
+    movzx   edi, byte [r13 + rbx]
+    call    net_put_hex8
+    inc     ebx
+    cmp     ebx, 6
+    jae     .mac_done
+    mov     edi, ':'
+    call    console_putc
+    jmp     .mac_loop
+.mac_done:
+    mov     edi, 10
+    call    console_putc
+
+    lea     rdi, [rel msg_net_ipv4]
+    call    console_write_cstr
+    lea     rdi, [rel net_ip]
+    call    net_put_ip
+    lea     rdi, [rel msg_net_slash]
+    call    console_write_cstr
+    mov     eax, [rel net_mask]
+    xor     ecx, ecx
+    mov     edx, 32
+.pc:
+    test    eax, 1
+    jz      .pc_next
+    inc     ecx
+.pc_next:
+    shr     eax, 1
+    dec     edx
+    jnz     .pc
+    mov     ebx, ecx
+    mov     edi, 1
+    mov     rsi, rbx
+    call    write_u64
+    lea     rdi, [rel msg_net_gw]
+    call    console_write_cstr
+    lea     rdi, [rel net_gw]
+    call    net_put_ip
+    lea     rdi, [rel msg_net_dns]
+    call    console_write_cstr
+    lea     rdi, [rel net_dns]
+    call    net_put_ip
+    mov     edi, 10
+    call    console_putc
+
+.done:
     pop     r13
     pop     r12
     pop     rbx

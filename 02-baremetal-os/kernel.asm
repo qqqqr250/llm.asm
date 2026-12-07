@@ -80,6 +80,9 @@ extern qemu_shutdown
 extern machine_reboot
 extern check_reboot_key
 extern net_fetch
+extern net_print_info
+extern crypto_selftest
+extern x25519_selftest
 
 extern mem_init
 extern g_heap_base
@@ -687,13 +690,13 @@ kernel_main:
     call    write_cstr
     jmp     .repl_loop
 
-    ; /fetch <http-url> - plain-HTTP GET over the polled e1000 stack
+    ; /fetch <http(s)-url> - GET over the polled e1000 stack
 .chk_fetch:
     mov     rdi, r12
     lea     rsi, [rel cmd_fetch]
     call    cmd_eq_or_args
     test    eax, eax
-    jz      .chk_ext
+    jz      .chk_net
     test    rdx, rdx
     jz      .fetch_usage
     mov     dil, VGA_ATTR_CYAN
@@ -705,6 +708,31 @@ kernel_main:
     mov     edi, 1
     lea     rsi, [rel msg_fetch_usage]
     call    write_cstr
+    jmp     .repl_loop
+
+    ; /net - print NIC link, MAC and IPv4 configuration
+.chk_net:
+    mov     rdi, r12
+    lea     rsi, [rel cmd_net]
+    call    str_eq
+    test    eax, eax
+    jz      .chk_cryptotest
+    mov     dil, VGA_ATTR_CYAN
+    call    vga_set_color
+    call    net_print_info
+    jmp     .repl_loop
+
+    ; /cryptotest - run SHA-256/HMAC/HKDF known-answer tests
+.chk_cryptotest:
+    mov     rdi, r12
+    lea     rsi, [rel cmd_cryptotest]
+    call    str_eq
+    test    eax, eax
+    jz      .chk_ext
+    mov     dil, VGA_ATTR_CYAN
+    call    vga_set_color
+    call    crypto_selftest
+    call    x25519_selftest
     jmp     .repl_loop
 
 .chk_ext:                               ; commands of the optional build
@@ -2812,16 +2840,17 @@ msg_repl_help:  db "Chat: /new /sessions /use N /status /tokens"
 %if TLOG
                 db " /tlog"
 %endif
-                db " /more /clear /think /nothink /bench /clock /turbo /fetch URL /halt /reboot /help", 10
+                db " /more /clear /think /nothink /bench /clock /turbo /net /fetch URL /halt /reboot /help", 10
 %else
 msg_repl_help:  db "Interactive Bare-Metal Chat (/status, /tokens"
 %if TLOG
                 db ", /tlog"
 %endif
-                db ", /more, /clear, /new, /think, /nothink, /bench, /clock, /turbo, /fetch URL, /halt, /reboot, /help)", 10
+                db ", /more, /clear, /new, /think, /nothink, /bench, /clock, /turbo, /net, /fetch URL, /halt, /reboot, /help)", 10
 %endif
                 db "/clock reports TSC vs effective MHz;  /turbo on|off enables or parks turbo/HWP", 10
-                db "/fetch http://host[:port]/path downloads a page over the e1000 NIC (plain HTTP only)", 10
+                db "/fetch http[s]://host[:port]/path downloads a page over the e1000 NIC (TLS 1.3 for https)", 10
+                db "/net prints NIC link speed, MAC and the current IPv4/gateway/DNS configuration", 10
                 db "Ctrl-R or a serial BREAK reboots at any time, even mid-generation", 10, 0
 msg_repl_prompt: db 10, "asm-llm> ", 0
 msg_chat_cleared: db "[chat] history cleared (ctx=0/", 0
@@ -2919,7 +2948,9 @@ cmd_turbo_off:  db "off", 0
 cmd_help:       db "/help", 0
 cmd_more:       db "/more", 0
 cmd_fetch:      db "/fetch", 0
-msg_fetch_usage: db "Usage: /fetch http://host[:port]/path", 10, 0
+cmd_net:        db "/net", 0
+cmd_cryptotest: db "/cryptotest", 0
+msg_fetch_usage: db "Usage: /fetch http[s]://host[:port]/path", 10, 0
 
 key_prompt:       db "prompt", 0
 key_max_tokens:   db "max_tokens", 0

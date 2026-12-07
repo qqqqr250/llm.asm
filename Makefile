@@ -152,6 +152,9 @@ OS_OBJS := \
 	$(OS_BUILD)/ctxshift.o \
 	$(OS_BUILD)/usb2ps2.o \
 	$(OS_BUILD)/net.o \
+	$(OS_BUILD)/crypto.o \
+	$(OS_BUILD)/x25519.o \
+	$(OS_BUILD)/tls.o \
 	$(OS_BUILD)/xhci.o \
 	$(OS_BUILD)/xhci_drivers_hid.o
 ifeq ($(TLOG),1)
