@@ -73,6 +73,7 @@ extern tlog_append
 %endif
 extern console_write
 extern console_write_cstr
+extern console_putc
 extern console_readline
 extern timer_init
 extern timer_ns
@@ -83,6 +84,18 @@ extern net_fetch
 extern net_print_info
 extern crypto_selftest
 extern x25519_selftest
+extern disk_init
+extern disk_count
+extern disk_capacity
+extern disk_model_ptr
+extern disk_print_info
+extern fat_mount
+extern fat_list
+extern fat_exists
+extern fat_info
+extern install_run
+extern install_cmdline_ptr
+extern install_version_ptr
 
 extern mem_init
 extern g_heap_base
@@ -227,6 +240,10 @@ kernel_main:
 .cmd_copied:
     call    parse_cmdline
 .no_cmdline:
+    lea     rax, [rel g_cmdline_buf]
+    mov     [rel install_cmdline_ptr], rax
+    lea     rax, [rel os_version_str]
+    mov     [rel install_version_ptr], rax
 
     ; Locate .asmbin: UEFI handoff (full 64-bit base/size, may be > 4 GiB)
     ; or the Multiboot 1 module (32-bit mod_start/mod_end, legacy fallback)
@@ -728,11 +745,137 @@ kernel_main:
     lea     rsi, [rel cmd_cryptotest]
     call    str_eq
     test    eax, eax
-    jz      .chk_ext
+    jz      .chk_disks
     mov     dil, VGA_ATTR_CYAN
     call    vga_set_color
     call    crypto_selftest
     call    x25519_selftest
+    jmp     .repl_loop
+
+    ; /disks - enumerate AHCI ports and GPT/MBR partitions
+.chk_disks:
+    mov     rdi, r12
+    lea     rsi, [rel cmd_disks]
+    call    str_eq
+    test    eax, eax
+    jz      .chk_install
+    mov     dil, VGA_ATTR_CYAN
+    call    vga_set_color
+    call    disk_init
+    test    eax, eax
+    jz      .disks_none
+    call    disk_print_info
+    jmp     .repl_loop
+.disks_none:
+    mov     edi, 1
+    lea     rsi, [rel msg_disks_none]
+    call    write_cstr
+    jmp     .repl_loop
+
+    ; /install <disk> [yes] - GPT + FAT32 ESP and copy the boot payload
+.chk_install:
+    mov     rdi, r12
+    lea     rsi, [rel cmd_install]
+    call    cmd_eq_or_args
+    test    eax, eax
+    jz      .chk_ext
+    test    rdx, rdx
+    jz      .install_usage
+    mov     rdi, rdx
+    call    k_parse_disk_idx
+    cmp     rax, -1
+    je      .install_usage
+    mov     rbx, rax
+    mov     [rel g_install_rest], rdi   ; survives the disk queries below
+    call    disk_init
+    call    disk_count
+    cmp     rbx, rax
+    jae     .install_bad_idx
+    mov     rdi, [rel g_install_rest]
+.skip_ws:
+    mov     al, [rdi]
+    cmp     al, ' '
+    je      .skip_ws1
+    cmp     al, 9
+    jne     .args_done
+.skip_ws1:
+    inc     rdi
+    jmp     .skip_ws
+.args_done:
+    lea     rsi, [rel cmd_yes]
+    call    str_eq
+    test    eax, eax
+    jnz     .install_go
+    ; Confirmation prompt: show exactly which disk will be erased.
+    mov     edi, 1
+    lea     rsi, [rel msg_install_warn]
+    call    write_cstr
+    mov     rdi, rbx
+    call    write_u64
+    mov     edi, 1
+    lea     rsi, [rel msg_install_warn2]
+    call    write_cstr
+    mov     rdi, rbx
+    call    disk_capacity
+    mov     rsi, rax
+    mov     edi, 1
+    call    write_u64
+    mov     edi, 1
+    lea     rsi, [rel msg_install_sectors]
+    call    write_cstr
+    mov     rdi, rbx
+    call    disk_model_ptr
+    mov     rdi, 1
+    mov     rsi, rax
+    call    write_cstr
+    mov     edi, 1
+    lea     rsi, [rel msg_install_confirm]
+    call    write_cstr
+    mov     rdi, rbx
+    call    write_u64
+    mov     edi, 1
+    lea     rsi, [rel msg_install_confirm2]
+    call    write_cstr
+    mov     rdi, rbx
+    call    write_u64
+    mov     edi, 1
+    lea     rsi, [rel msg_install_tail]
+    call    write_cstr
+    jmp     .repl_loop
+.install_usage:
+    mov     edi, 1
+    lea     rsi, [rel msg_install_usage]
+    call    write_cstr
+    jmp     .repl_loop
+.install_bad_idx:
+    mov     edi, 1
+    lea     rsi, [rel msg_install_bad_idx]
+    call    write_cstr
+    jmp     .repl_loop
+.install_go:
+    mov     dil, VGA_ATTR_CYAN
+    call    vga_set_color
+    mov     edi, ebx
+    call    install_run
+    test    eax, eax
+    jz      .install_done
+    mov     edi, 1
+    lea     rsi, [rel msg_install_fail]
+    call    write_cstr
+    test    eax, eax
+    jns     .fail_code
+    neg     eax
+.fail_code:
+    movsx   rsi, eax
+    mov     edi, 1
+    call    write_u64
+    mov     edi, 10
+    call    console_putc
+    jmp     .repl_loop
+.install_done:
+    mov     edi, 1
+    lea     rsi, [rel msg_install_done]
+    call    write_cstr
     jmp     .repl_loop
 
 .chk_ext:                               ; commands of the optional build
@@ -2093,6 +2236,34 @@ cmd_eq_or_args:
     ret
 
 ; ============================================================================
+; u64 k_parse_disk_idx(rdi = args) -> rax = index (0..63) or -1, rdi = rest
+; ============================================================================
+k_parse_disk_idx:
+    xor     eax, eax
+    xor     ecx, ecx
+.lp:
+    movzx   edx, byte [rdi]
+    sub     edx, '0'
+    cmp     edx, 9
+    ja      .end
+    imul    rax, rax, 10
+    add     rax, rdx
+    inc     rdi
+    inc     ecx
+    cmp     ecx, 4
+    ja      .bad
+    jmp     .lp
+.end:
+    test    ecx, ecx
+    jz      .bad
+    cmp     rax, 64
+    jae     .bad
+    ret
+.bad:
+    mov     rax, -1
+    ret
+
+; ============================================================================
 ; Boot Banner Printer (80-column clean, colored on VGA + crisp text on COM1)
 ; ============================================================================
 print_boot_banner:
@@ -2840,17 +3011,18 @@ msg_repl_help:  db "Chat: /new /sessions /use N /status /tokens"
 %if TLOG
                 db " /tlog"
 %endif
-                db " /more /clear /think /nothink /bench /clock /turbo /net /fetch URL /halt /reboot /help", 10
+                db " /more /clear /think /nothink /bench /clock /turbo /net /fetch URL /disks /install /halt /reboot /help", 10
 %else
 msg_repl_help:  db "Interactive Bare-Metal Chat (/status, /tokens"
 %if TLOG
                 db ", /tlog"
 %endif
-                db ", /more, /clear, /new, /think, /nothink, /bench, /clock, /turbo, /net, /fetch URL, /halt, /reboot, /help)", 10
+                db ", /more, /clear, /new, /think, /nothink, /bench, /clock, /turbo, /net, /fetch URL, /disks, /install, /halt, /reboot, /help)", 10
 %endif
                 db "/clock reports TSC vs effective MHz;  /turbo on|off enables or parks turbo/HWP", 10
                 db "/fetch http[s]://host[:port]/path downloads a page over the e1000 NIC (TLS 1.3 for https)", 10
                 db "/net prints NIC link speed, MAC and the current IPv4/gateway/DNS configuration", 10
+                db "/disks lists AHCI disks and partitions;  /install <disk> writes the OS (destroys the disk)", 10
                 db "Ctrl-R or a serial BREAK reboots at any time, even mid-generation", 10, 0
 msg_repl_prompt: db 10, "asm-llm> ", 0
 msg_chat_cleared: db "[chat] history cleared (ctx=0/", 0
@@ -2950,6 +3122,21 @@ cmd_more:       db "/more", 0
 cmd_fetch:      db "/fetch", 0
 cmd_net:        db "/net", 0
 cmd_cryptotest: db "/cryptotest", 0
+cmd_disks:      db "/disks", 0
+cmd_install:    db "/install", 0
+cmd_yes:        db "yes", 0
+os_version_str: db "0.5.0", 0
+msg_disks_none: db "[disks] no AHCI controller or disk found", 10, 0
+msg_install_usage: db "Usage: /install <disk>   (then repeat with 'yes' to confirm)", 10, 0
+msg_install_bad_idx: db "[install] no such disk; run /disks", 10, 0
+msg_install_warn: db "[install] ERASE disk ", 0
+msg_install_warn2: db ": ", 0
+msg_install_sectors: db " sectors, model: ", 0
+msg_install_confirm: db 10, "[install] this destroys all data on disk ", 0
+msg_install_confirm2: db "; type: /install ", 0
+msg_install_fail: db "[install] FAILED, code ", 0
+msg_install_done: db "[install] complete; power off, remove the installer medium, boot the disk", 10, 0
+msg_install_tail: db " yes", 10, 0
 msg_fetch_usage: db "Usage: /fetch http[s]://host[:port]/path", 10, 0
 
 key_prompt:       db "prompt", 0
@@ -3012,6 +3199,7 @@ alignb 8
 g_mod_start:      resq 1
 g_mod_end:        resq 1
 g_mod_size:       resq 1
+g_install_rest:   resq 1              ; /install args after the disk index
 g_active_cores:   resq 1
 g_chat_pos:       resq 1
 g_trunc_pos:      resq 1

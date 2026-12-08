@@ -22,7 +22,7 @@
 ;   +16 dd UEFI_HANDOFF_VERSION
 ;   +20 dd 0
 %define UEFI_KHDR_MAGIC         0x31494645554D4C4C  ; "LLMUEFI1"
-%define UEFI_HANDOFF_VERSION    1
+%define UEFI_HANDOFF_VERSION    2
 
 ; --- Handoff struct (at region + 0) ---
 %define HANDOFF_MAGIC           0x31444E41484D4C4C  ; "LLMHAND1"
@@ -40,7 +40,11 @@
 %define HO_UEFI_MMAP_PTR        80      ; u64  raw final UEFI memory map
 %define HO_UEFI_MMAP_SIZE       88      ; u64
 %define HO_UEFI_DESC_SIZE       96      ; u64
-%define HO_SIZEOF               104
+%define HO_KERNEL_IMG_BASE      104     ; u64  raw \LLM\KERNEL.ELF bytes (LoaderData)
+%define HO_KERNEL_IMG_SIZE      112     ; u64  0 if unavailable
+%define HO_LOADER_IMG_BASE      120     ; u64  raw \EFI\BOOT\BOOTX64.EFI bytes
+%define HO_LOADER_IMG_SIZE      128     ; u64  0 if unavailable
+%define HO_SIZEOF               136
 
 ; --- Handoff region layout (one allocation, LoaderData, below 4 GiB) ---
 %define HO_REGION_PAGES         32                  ; 128 KiB

@@ -275,6 +275,9 @@ efi_main:
     ; ---- 2. Kernel ELF64 ---------------------------------------------------
     call    load_kernel
 
+    ; ---- 2b. This loader's own file (for /install on the target ESP) ------
+    call    load_self_image
+
     ; Keep the SMP trampoline page (TRAMP_BASE) away from firmware use.
     ; Failure is not fatal: it is normally boot-services memory that becomes
     ; free at ExitBootServices.
@@ -537,6 +540,7 @@ load_kernel:
     mov     rcx, r12
     call    file_size
     mov     r13, rax
+    mov     [rel g_ksize], rax
     cmp     r13, 64
     jb      .bad
     cmp     r13, KERNEL_MAX_FILE
@@ -713,6 +717,58 @@ load_kernel:
     ret
 .bad:
     DIE     s_e_kernel_bad
+
+; ----------------------------------------------------------------------------
+; load_self_image: read \EFI\BOOT\BOOTX64.EFI into a pool buffer so the kernel
+; can install it on a target ESP. Optional: failure just leaves size 0.
+; ----------------------------------------------------------------------------
+load_self_image:
+    push    rbx
+    push    r12
+    push    r13
+    sub     rsp, 0x20
+
+    lea     rcx, [rel p_self]
+    call    open_file
+    test    rax, rax
+    jz      .out
+    mov     r12, rax
+    mov     rcx, r12
+    call    file_size
+    mov     r13, rax
+    cmp     r13, 64
+    jb      .close
+    mov     rbx, 8 << 20                ; sane cap for the loader image
+    cmp     r13, rbx
+    ja      .close
+    mov     ecx, EFI_LOADER_DATA
+    mov     rdx, r13
+    lea     r8, [rel g_limg]
+    mov     rax, [rel g_bs]
+    call    [rax + BS_ALLOCATE_POOL]
+    test    rax, rax
+    js      .close
+    mov     rcx, r12
+    mov     rdx, [rel g_limg]
+    mov     r8, r13
+    call    file_read
+    test    rax, rax
+    js      .fail
+    mov     [rel g_limg_size], r13
+.close:
+    mov     rcx, r12
+    call    [r12 + FILE_CLOSE]
+    jmp     .out
+.fail:
+    mov     qword [rel g_limg], 0
+    mov     qword [rel g_limg_size], 0
+    jmp     .close
+.out:
+    add     rsp, 0x20
+    pop     r13
+    pop     r12
+    pop     rbx
+    ret
 
 ; ----------------------------------------------------------------------------
 ; enumerate_model: open \LLM\MODEL.000 .. until one is missing; sum sizes.
@@ -1054,6 +1110,14 @@ fill_handoff:
     mov     [rdx + HO_ARENA_BYTES], rax
     lea     rax, [rdx + HO_OFF_UEFI_MMAP]
     mov     [rdx + HO_UEFI_MMAP_PTR], rax
+    mov     rax, [rel g_kbuf]
+    mov     [rdx + HO_KERNEL_IMG_BASE], rax
+    mov     rax, [rel g_ksize]
+    mov     [rdx + HO_KERNEL_IMG_SIZE], rax
+    mov     rax, [rel g_limg]
+    mov     [rdx + HO_LOADER_IMG_BASE], rax
+    mov     rax, [rel g_limg_size]
+    mov     [rdx + HO_LOADER_IMG_SIZE], rax
 
     lea     rcx, [rdx + HO_OFF_MBI]
     mov     eax, 0x40                   ; mmap valid
@@ -1471,6 +1535,7 @@ hexdigits:          db '0123456789ABCDEF'
 p_kernel:           dw __utf16__('\LLM\KERNEL.ELF'), 0
 p_cmdline:          dw __utf16__('\LLM\CMDLINE.TXT'), 0
 p_model:            dw __utf16__('\LLM\MODEL.000'), 0      ; digits patched
+p_self:             dw __utf16__('\EFI\BOOT\BOOTX64.EFI'), 0
 
 s_banner:           dw __utf16__(`\r\nasm-llm UEFI loader (BOOTX64.EFI) - 64-bit model handoff\r\n`), 0
 s_rsdp:             dw __utf16__('ACPI RSDP        : '), 0
@@ -1558,6 +1623,9 @@ g_tmp_handle:       dq 0
 g_tmp_u64:          dq 0
 g_tmp_addr:         dq 0
 g_kbuf:             dq 0
+g_ksize:            dq 0
+g_limg:             dq 0
+g_limg_size:        dq 0
 g_phnum:            dq 0
 g_phentsize:        dq 0
 g_kmin:             dq 0

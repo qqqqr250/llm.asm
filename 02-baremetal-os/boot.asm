@@ -44,6 +44,10 @@ global g_boot_path
 global g_uefi_model_base
 global g_uefi_model_size
 global g_uefi_rsdp
+global g_uefi_kimg_base
+global g_uefi_kimg_size
+global g_uefi_limg_base
+global g_uefi_limg_size
 global msr_rd_safe
 global msr_wr_safe
 
@@ -279,6 +283,14 @@ uefi_entry64:
     mov     [rel g_uefi_model_size], rax
     mov     rax, [r12 + HO_RSDP]
     mov     [rel g_uefi_rsdp], rax
+    mov     rax, [r12 + HO_KERNEL_IMG_BASE]
+    mov     [rel g_uefi_kimg_base], rax
+    mov     rax, [r12 + HO_KERNEL_IMG_SIZE]
+    mov     [rel g_uefi_kimg_size], rax
+    mov     rax, [r12 + HO_LOADER_IMG_BASE]
+    mov     [rel g_uefi_limg_base], rax
+    mov     rax, [r12 + HO_LOADER_IMG_SIZE]
+    mov     [rel g_uefi_limg_size], rax
     mov     dword [rel g_boot_path], BOOT_PATH_UEFI
 
     ; Build the same 16 GiB identity map as the 32-bit path
@@ -683,6 +695,10 @@ alignb 8
 g_uefi_model_base: resq 1
 g_uefi_model_size: resq 1
 g_uefi_rsdp:    resq 1
+g_uefi_kimg_base: resq 1
+g_uefi_kimg_size: resq 1
+g_uefi_limg_base: resq 1
+g_uefi_limg_size: resq 1
 alignb 4
 g_msr_probe:    resd 1
 g_msr_ok:       resd 1

@@ -156,7 +156,10 @@ OS_OBJS := \
 	$(OS_BUILD)/x25519.o \
 	$(OS_BUILD)/tls.o \
 	$(OS_BUILD)/xhci.o \
-	$(OS_BUILD)/xhci_drivers_hid.o
+	$(OS_BUILD)/xhci_drivers_hid.o \
+	$(OS_BUILD)/disk.o \
+	$(OS_BUILD)/fat.o \
+	$(OS_BUILD)/install.o
 ifeq ($(TLOG),1)
 OS_OBJS += $(OS_BUILD)/tlog.o $(OS_BUILD)/tlogcmd.o
 endif
