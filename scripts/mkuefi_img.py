@@ -27,11 +27,12 @@ import sys
 
 SECTOR = 512
 PART_LBA = 2048                  # 1 MiB aligned partition start
-SPC = 64                         # 32 KiB clusters
-CLUSTER = SECTOR * SPC
+DEFAULT_SPC = 0                  # 0 = pick the smallest workable cluster size
 RESERVED = 32
 NFATS = 2
 MIN_FAT32_CLUSTERS = 65525 + 64  # FAT32 needs >= 65525 clusters
+AUTO_MAX_CLUSTERS = 4_000_000    # keep the FAT itself small (~16 MiB) on auto
+MAX_SPC = 64                     # 32 KiB clusters (Windows-friendly upper bound)
 EOC = 0x0FFFFFFF
 DEFAULT_CHUNK = 2 << 30          # 2 GiB: far from any signed-32-bit edge
 FAT32_MAX_FILE = (4 << 30) - 1
@@ -72,11 +73,13 @@ def main():
     ap.add_argument("--model", required=True)
     ap.add_argument("--out", required=True)
     ap.add_argument("--cmdline", default="")
+    ap.add_argument("--spc", type=int, default=DEFAULT_SPC,
+                    help="sectors per cluster; 0 picks the smallest workable size")
     ap.add_argument("--chunk-size", type=int, default=DEFAULT_CHUNK)
     args = ap.parse_args()
 
-    if not (CLUSTER <= args.chunk_size <= FAT32_MAX_FILE):
-        sys.exit(f"--chunk-size must be in [{CLUSTER}, {FAT32_MAX_FILE}]")
+    if args.spc and not 1 <= args.spc <= MAX_SPC:
+        sys.exit(f"--spc must be in [0, {MAX_SPC}]")
 
     model_size = os.path.getsize(args.model)
     with open(args.model, "rb") as f:
@@ -109,15 +112,51 @@ def main():
         llm.children.append(Node(f"MODEL.{i:03d}", False, src=args.model, offset=off,
                                  size=min(args.chunk_size, model_size - off)))
 
+    # ---- Cluster size -------------------------------------------------------
+    nodes = []
+
+    def walk(n):
+        nodes.append(n)
+        for c in n.children:
+            walk(c)
+
+    walk(root)
+    # +2 for the "." / ".." entries, +1 for the root volume label
+    dir_need = max((len(n.children) + 2 + (1 if n is root else 0)) * 32
+                   for n in nodes if n.is_dir)
+
+    def used_for(cl):
+        return sum(1 if n.is_dir else (max(1, math.ceil(n.size / cl)) if n.size else 0)
+                   for n in nodes)
+
+    if args.spc:
+        spc = args.spc
+        cluster = SECTOR * spc
+        if cluster < dir_need:
+            sys.exit(f"--spc {spc} is too small for the directory layout "
+                     f"({dir_need} B needed)")
+    else:
+        spc, cluster = MAX_SPC, SECTOR * MAX_SPC
+        for cand in range(1, MAX_SPC + 1):
+            cl = SECTOR * cand
+            if cl < dir_need:
+                continue
+            if max(MIN_FAT32_CLUSTERS, used_for(cl) + 64) <= AUTO_MAX_CLUSTERS:
+                spc, cluster = cand, cl
+                break
+
+    if not (cluster <= args.chunk_size <= FAT32_MAX_FILE):
+        sys.exit(f"--chunk-size must be in [{cluster}, {FAT32_MAX_FILE}]")
+
     # ---- Cluster allocation (contiguous, depth-first) -----------------------
     order = []
     nxt = 2
 
     def alloc(n):
         nonlocal nxt
-        n.nclus = 1 if n.is_dir else max(1, math.ceil(n.size / CLUSTER)) if n.size else 0
+        n.nclus = 1 if n.is_dir else max(1, math.ceil(n.size / cluster)) if n.size else 0
         if n.is_dir:
-            assert (len(n.children) + 2) * 32 <= CLUSTER
+            assert (len(n.children) + 2) * 32 <= cluster
         if n.nclus:
             n.clus, nxt = nxt, nxt + n.nclus
         order.append(n)
@@ -129,11 +168,11 @@ def main():
     nclusters = max(MIN_FAT32_CLUSTERS, used + 64)
     fat_sectors = math.ceil((nclusters + 2) * 4 / SECTOR)
     data_lba = RESERVED + NFATS * fat_sectors          # relative to partition
-    part_sectors = data_lba + nclusters * SPC
+    part_sectors = data_lba + nclusters * spc
     disk_sectors = PART_LBA + part_sectors + 2048
 
     def clus_off(c):
-        return (PART_LBA + data_lba + (c - 2) * SPC) * SECTOR
+        return (PART_LBA + data_lba + (c - 2) * spc) * SECTOR
 
     # ---- Write ------------------------------------------------------------
     with open(args.out, "wb") as out:
@@ -150,7 +189,7 @@ def main():
         bs = bytearray(SECTOR)
         struct.pack_into(
             "<3s8sHBHBHHBHHHII", bs, 0, b"\xEB\x58\x90", b"ASMLLMOS",
-            SECTOR, SPC, RESERVED, NFATS, 0, 0, 0xF8, 0, 63, 255, PART_LBA, part_sectors)
+            SECTOR, spc, RESERVED, NFATS, 0, 0, 0xF8, 0, 63, 255, PART_LBA, part_sectors)
         struct.pack_into(
             "<IHHIHH12sBBBI11s8s", bs, 36, fat_sectors, 0, 0, 2, 1, 6, b"\x00" * 12,
             0x80, 0, 0x29, 0x20261128, b"ASMLLM_UEFI", b"FAT32   ")
@@ -221,8 +260,8 @@ def main():
             if n.name.startswith("MODEL."):
                 print(f"  {n.name}: {n.size:,} B")
 
-    print(f"[mkuefi_img] {args.out}: {disk_sectors * SECTOR / 2**30:.2f} GiB, "
-          f"FAT32 {nclusters} clusters x {CLUSTER // 1024} KiB, "
+    print(f"[mkuefi_img] {args.out}: {disk_sectors * SECTOR / 2**20:.2f} MiB, "
+          f"FAT32 {nclusters} clusters x {cluster} B, "
           f"model {model_size:,} B in {nchunks} chunk(s)")
 
 

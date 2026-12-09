@@ -33,7 +33,10 @@ python3 "$ROOT/scripts/mkuefi_img.py" --loader "$LOADER" --kernel "$KERNEL" \
 if [[ "${RUN:-0}" == "1" ]]; then
     ACCEL=(-cpu max)
     [[ -w /dev/kvm ]] && ACCEL=(-enable-kvm -cpu host)
+    # The kernel has an AHCI driver, not virtio: attach the image as a SATA disk.
     exec qemu-system-x86_64 -machine q35 "${ACCEL[@]}" -m "${RAM:-14G}" -smp "${SMP:-4}" \
-        -bios "$OVMF" -drive file="$OUT_IMG",format=raw,if=virtio \
+        -bios "$OVMF" \
+        -drive if=none,id=d0,file="$OUT_IMG",format=raw,cache=unsafe \
+        -device ide-hd,drive=d0,bus=ide.0 \
         -nographic -no-reboot
 fi

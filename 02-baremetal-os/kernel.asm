@@ -821,7 +821,8 @@ kernel_main:
     mov     edi, 1
     lea     rsi, [rel msg_install_warn]
     call    write_cstr
-    mov     rdi, rbx
+    mov     edi, 1
+    mov     esi, ebx
     call    write_u64
     mov     edi, 1
     lea     rsi, [rel msg_install_warn2]
@@ -842,12 +843,14 @@ kernel_main:
     mov     edi, 1
     lea     rsi, [rel msg_install_confirm]
     call    write_cstr
-    mov     rdi, rbx
+    mov     edi, 1
+    mov     esi, ebx
     call    write_u64
     mov     edi, 1
     lea     rsi, [rel msg_install_confirm2]
     call    write_cstr
-    mov     rdi, rbx
+    mov     edi, 1
+    mov     esi, ebx
     call    write_u64
     mov     edi, 1
     lea     rsi, [rel msg_install_tail]

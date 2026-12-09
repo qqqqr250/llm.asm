@@ -163,7 +163,9 @@ to and updates any GPT ESP disk it finds.
 
 `scripts/mkuefi.sh` builds the **installer USB image**: a raw UEFI boot disk holding the
 loader, the kernel and the model (the same payload a UEFI boot takes from RAM), so the
-source and target share one FAT32 implementation. Put it on a FAT32 USB stick:
+source and target share one FAT32 implementation. Its size tracks the model only (a
+24 MiB model yields a ~35 MiB image, because the cluster size is picked automatically),
+so it fits a small USB stick. Put it on a FAT32 USB stick:
 
 ```bash
 make install-usb INSTALL_MODEL=models/qwen3-0.6b-q8_0.asmbin
@@ -207,7 +209,7 @@ Example:
 - `<size>` and `<sha256>` are checked before anything is written; the downloaded bytes
   go to kernel RAM first, are hashed, written to an `APT.NEW` temp file, re-read and re-hashed
   over the FAT32 volume, and only then atomically renamed over the final name (same-directory
-  rename of `<esp-path>` -> `APT.NEW`).
+  rename of `APT.NEW` -> `<esp-path>`).
 - `\LLM\VERSION.TXT` is bumped for the kernel package, so the next `/apt upgrade` compares
   against a fresh version.
 - HTTPS uses the built-in TLS 1.3 client (see [Console networking](#console-networking)); the

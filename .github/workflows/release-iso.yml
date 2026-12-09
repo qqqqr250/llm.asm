@@ -51,6 +51,27 @@ jobs:
       - name: Build the bootable ISO
         run: make os-iso
 
+      - name: Build the USB installer image (UEFI, self-installing)
+        run: |
+          make install-usb \
+            INSTALL_MODEL=models/qwen3-0.6b-q8_0.asmbin \
+            INSTALL_USB=build/asm-llm-os-installer.img
+
+      - name: Verify the installer image
+        run: |
+          test -f build/asm-llm-os-installer.img
+          ls -lh build/asm-llm-os-installer.img
+          python3 -c "import os,struct; p='build/asm-llm-os-installer.img'; n=os.path.getsize(p); m=open(p,'rb').read(512); assert m[510:512]==b'\x55\xAA', 'no MBR signature'; assert 0 < n < 2**31, n; print(f'installer: {n} bytes, partition type {m[450]:#04x}')"
+
+      - name: Build the /apt package index (default update source)
+        run: |
+          cp build/os/asm-llm-os.elf64 build/KERNEL.ELF
+          SIZE=$(stat -c%s build/KERNEL.ELF)
+          SHA=$(sha256sum build/KERNEL.ELF | awk '{print $1}')
+          VER="${GITHUB_REF_NAME#v}"
+          printf '\\LLM\\KERNEL.ELF %s %s %s /KERNEL.ELF\n' "$SIZE" "$SHA" "$VER" > build/index.txt
+          cat build/index.txt
+
       - name: Verify ISO layout
         run: |
           xorriso -indev build/asm-llm-os.iso -find /boot -maxdepth 2 2>/dev/null
@@ -91,17 +112,35 @@ jobs:
       - name: Checksum the ISO
         run: |
           (cd build && sha256sum asm-llm-os.iso > asm-llm-os.iso.sha256)
-          cat build/asm-llm-os.iso.sha256
+          (cd build && sha256sum asm-llm-os-installer.img > asm-llm-os-installer.img.sha256)
+          (cd build && sha256sum KERNEL.ELF > KERNEL.ELF.sha256)
+          cat build/asm-llm-os.iso.sha256 build/asm-llm-os-installer.img.sha256 build/KERNEL.ELF.sha256
 
       - name: Release notes with checksum
         run: |
           HASH=$(awk '{print $1}' build/asm-llm-os.iso.sha256)
+          IHASH=$(awk '{print $1}' build/asm-llm-os-installer.img.sha256)
+          ISIZE=$(stat -c%s build/asm-llm-os-installer.img)
           cat > build/release-notes.md <<EOF
-          Bootable hybrid BIOS+UEFI GRUB Multiboot ISO with Qwen3-0.6B Q8_0 baked in.
+          Bootable hybrid BIOS+UEFI GRUB Multiboot ISO with Qwen3-0.6B Q8_0 baked in,
+          plus the UEFI **installer USB image** and the `/apt` self-update assets.
 
-          Run:
+          Run the ISO:
           \`\`\`
           qemu-system-x86_64 -enable-kvm -cpu host -m 2G -smp 16 -cdrom asm-llm-os.iso -boot d -serial stdio
+          \`\`\`
+
+          Install onto a real PC disk (write \`asm-llm-os-installer.img\` to a USB stick, ${ISIZE} bytes, SHA-256 ${IHASH}):
+          \`\`\`
+          /disks
+          /install <disk>        # prints the plan, then
+          /install <disk> yes    # writes GPT + FAT32 ESP and verifies it
+          \`\`\`
+
+          Self-update an installed system (this release ships \`index.txt\` and \`KERNEL.ELF\`):
+          \`\`\`
+          /apt update            # default base: this release's download directory
+          /apt upgrade           # downloads, SHA-256 verifies, atomically renames, bumps VERSION.TXT
           \`\`\`
 
           SHA-256: \`${HASH}\`
@@ -118,6 +157,11 @@ jobs:
           files: |
             build/asm-llm-os.iso
             build/asm-llm-os.iso.sha256
+            build/asm-llm-os-installer.img
+            build/asm-llm-os-installer.img.sha256
+            build/KERNEL.ELF
+            build/KERNEL.ELF.sha256
+            build/index.txt
           fail_on_unmatched_files: true
           draft: false
           prerelease: false

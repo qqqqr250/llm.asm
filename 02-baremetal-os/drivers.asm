@@ -760,8 +760,12 @@ pit_wait_ticks:
 
 ; void pit_delay_us(uint64 us in rdi)
 ; Accurate microsecond delay using PIT Channel 2 (supports arbitrary durations).
+; Preserves rax/rcx/rdx: callers use ecx as a spin budget around the call.
 pit_delay_us:
     push    rbx
+    push    rax
+    push    rcx
+    push    rdx
     ; Total PIT ticks = us * 1193182 / 1000000
     mov     rax, rdi
     mov     rcx, PIT_FREQ_HZ
@@ -785,6 +789,9 @@ pit_delay_us:
     call    pit_wait_ticks
     jmp     .chunk_lp
 .done:
+    pop     rdx
+    pop     rcx
+    pop     rax
     pop     rbx
     ret
 

@@ -115,6 +115,7 @@ disk_msg_cap:    db ": ", 0
 disk_msg_mib:    db " MiB, ", 0
 disk_msg_model:  db "model ", 0
 disk_msg_sect:   db " sectors", 10, 0
+disk_msg_comma:  db ", ", 0
 disk_msg_ioerr:  db "[disk] I/O error", 10, 0
 disk_msg_parts:  db "  partitions:", 10, 0
 disk_msg_part:   db "    #", 0
@@ -871,33 +872,7 @@ disk_init:
     lea     rdx, [rel disk_model_tmp]
     call    disk_add
 
-    ; report: [disk] N: X MiB, model Y
-    lea     rdi, [rel disk_msg_slot]
-    call    console_write_cstr
-    mov     edi, [rel disk_num]
-    dec     edi
-    mov     esi, edi
-    mov     edi, 0
-    ; print index with write_u64 needs fd; use console
-    mov     eax, [rel disk_num]
-    dec     eax
-    mov     rdi, rax
-    call    write_hex64_raw
-    lea     rdi, [rel disk_msg_cap]
-    call    console_write_cstr
-    mov     rax, r14
-    shr     rax, 11
-    mov     rdi, rax
-    call    write_hex64_raw
-    lea     rdi, [rel disk_msg_mib]
-    call    console_write_cstr
-    lea     rdi, [rel disk_msg_model]
-    call    console_write_cstr
-    lea     rdi, [rel disk_model_tmp]
-    call    console_write_cstr
-    mov     edi, 10
-    call    console_putc
-
+    ; No per-disk report here: /disks prints the table (disk_print_info).
 .next:
     inc     r13d
     jmp     .port
@@ -1091,18 +1066,26 @@ disk_print_info:
 
     lea     rdi, [rel disk_msg_slot]
     call    console_write_cstr
-    mov     rdi, r13
-    call    write_hex64_raw
+    mov     edi, 1
+    mov     rsi, r13
+    call    write_u64
     lea     rdi, [rel disk_msg_cap]
     call    console_write_cstr
-    mov     rax, [rbx + D_SECS]
-    shr     rax, 11
-    mov     rdi, rax
-    call    write_hex64_raw
+    mov     rsi, [rbx + D_SECS]
+    shr     rsi, 11
+    mov     edi, 1
+    call    write_u64
     lea     rdi, [rel disk_msg_mib]
+    call    console_write_cstr
+    lea     rdi, [rel disk_msg_model]
     call    console_write_cstr
     lea     rdi, [rbx + D_MODEL]
     call    console_write_cstr
+    lea     rdi, [rel disk_msg_comma]
+    call    console_write_cstr
+    mov     edi, 1
+    mov     rsi, [rbx + D_SECS]
+    call    write_u64
     lea     rdi, [rel disk_msg_sect]
     call    console_write_cstr
 
@@ -1132,6 +1115,14 @@ disk_print_info:
     jmp     .gpt
 
 .mbr:
+    ; The GPT probe above overwrote disk_secbuf with LBA 1: reload the MBR.
+    mov     edi, r13d
+    xor     esi, esi
+    mov     edx, 1
+    lea     rcx, [rel disk_secbuf]
+    call    disk_read
+    test    eax, eax
+    js      .next
     lea     rdi, [rel disk_msg_parts]
     call    console_write_cstr
     xor     r14d, r14d
@@ -1147,8 +1138,9 @@ disk_print_info:
     jz      .part_next
     lea     rdi, [rel disk_msg_part]
     call    console_write_cstr
-    mov     rdi, r14
-    call    write_hex64_raw
+    mov     edi, 1
+    mov     rsi, r14
+    call    write_u64
     lea     rdi, [rel disk_msg_type]
     call    console_write_cstr
     movzx   eax, byte [rbx + 4]
@@ -1156,14 +1148,14 @@ disk_print_info:
     call    write_hex64_raw
     lea     rdi, [rel disk_msg_lba]
     call    console_write_cstr
-    mov     eax, [rbx + 8]
-    mov     rdi, rax
-    call    write_hex64_raw
+    mov     esi, [rbx + 8]
+    mov     edi, 1
+    call    write_u64
     lea     rdi, [rel disk_msg_cnt]
     call    console_write_cstr
-    mov     eax, [rbx + 12]
-    mov     rdi, rax
-    call    write_hex64_raw
+    mov     esi, [rbx + 12]
+    mov     edi, 1
+    call    write_u64
     mov     edi, 10
     call    console_putc
 .part_next:
@@ -1209,18 +1201,19 @@ disk_print_info:
 
     lea     rdi, [rel disk_msg_gpart]
     call    console_write_cstr
-    mov     rdi, r14
-    call    write_hex64_raw
+    mov     edi, 1
+    mov     rsi, r14
+    call    write_u64
     lea     rdi, [rel disk_msg_gstart]
     call    console_write_cstr
-    mov     rax, [rbx + 32]
-    mov     rdi, rax
-    call    write_hex64_raw
+    mov     rsi, [rbx + 32]
+    mov     edi, 1
+    call    write_u64
     lea     rdi, [rel disk_msg_glast]
     call    console_write_cstr
-    mov     rax, [rbx + 40]
-    mov     rdi, rax
-    call    write_hex64_raw
+    mov     rsi, [rbx + 40]
+    mov     edi, 1
+    call    write_u64
 
     ; ESP type?
     lea     rsi, [rel disk_esp_guid]
