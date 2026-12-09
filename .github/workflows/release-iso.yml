@@ -109,7 +109,7 @@ jobs:
             --expect-model Qwen3-0.6B --expect-quant Q8_0 \
             --log build/iso-smoke.log
 
-      - name: Checksum the ISO
+      - name: Checksums
         run: |
           (cd build && sha256sum asm-llm-os.iso > asm-llm-os.iso.sha256)
           (cd build && sha256sum asm-llm-os-installer.img > asm-llm-os-installer.img.sha256)
