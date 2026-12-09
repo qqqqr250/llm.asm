@@ -1846,6 +1846,88 @@ fat_unlink:
     pop     rbx
     ret
 
+; int fat_rename(rdi=oldpath, rsi=newpath) -> 0 ok / -1 generic / -2 exists / -3 cross-dir
+; Same-directory rename: rewrites the 8.3 name in place, so an already
+; verified temp file can replace its final name without a data copy.
+global fat_rename
+fat_rename:
+    push    rbx
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    sub     rsp, 32
+
+    mov     r12, rdi                     ; old path
+    mov     r13, rsi                     ; new path
+
+    mov     rdi, r12
+    call    fat_resolve
+    cmp     eax, -1
+    je      .bad
+    mov     r14d, eax                    ; old parent cluster
+    mov     edi, r14d
+    lea     rsi, [rel fat_name83]
+    call    fat_lookup
+    test    eax, eax
+    js      .bad
+    mov     rbx, [rel fat_ent_lba]       ; entry sector/lba
+    mov     r15d, [rel fat_ent_off]      ; entry offset in sector
+
+    mov     rdi, r13
+    call    fat_resolve
+    cmp     eax, -1
+    je      .bad
+    cmp     eax, r14d
+    jne     .crossdir
+    mov     edi, eax
+    lea     rsi, [rel fat_name83]        ; new basename
+    call    fat_lookup
+    cmp     eax, 0
+    je      .exists
+
+    ; rewrite the name field of the old directory entry
+    mov     edi, [rel fat_disk]
+    mov     rsi, rbx
+    mov     edx, 1
+    lea     rcx, [rel fat_dsec]
+    call    disk_read
+    test    eax, eax
+    js      .bad
+    lea     rdi, [rel fat_dsec]
+    add     rdi, r15
+    lea     rsi, [rel fat_name83]
+    mov     ecx, 11
+    rep movsb
+    mov     edi, [rel fat_disk]
+    mov     rsi, rbx
+    mov     edx, 1
+    lea     rcx, [rel fat_dsec]
+    call    disk_write
+    test    eax, eax
+    js      .bad
+    mov     edi, [rel fat_disk]
+    call    disk_flush
+    xor     eax, eax
+    jmp     .out
+
+.exists:
+    mov     eax, -2
+    jmp     .out
+.crossdir:
+    mov     eax, -3
+    jmp     .out
+.bad:
+    mov     eax, -1
+.out:
+    add     rsp, 32
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbx
+    ret
+
 ; int fat_mkdir(rdi=path) -> 0/-1
 fat_mkdir:
     push    rbx

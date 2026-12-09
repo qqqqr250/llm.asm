@@ -96,6 +96,8 @@ extern fat_info
 extern install_run
 extern install_cmdline_ptr
 extern install_version_ptr
+extern apt_update
+extern apt_upgrade
 
 extern mem_init
 extern g_heap_base
@@ -778,7 +780,7 @@ kernel_main:
     lea     rsi, [rel cmd_install]
     call    cmd_eq_or_args
     test    eax, eax
-    jz      .chk_ext
+    jz      .chk_apt
     test    rdx, rdx
     jz      .install_usage
     mov     rdi, rdx
@@ -859,9 +861,11 @@ kernel_main:
     call    install_run
     test    eax, eax
     jz      .install_done
+    mov     ebx, eax                     ; write_cstr clobbers caller-saved regs
     mov     edi, 1
     lea     rsi, [rel msg_install_fail]
     call    write_cstr
+    mov     eax, ebx
     test    eax, eax
     jns     .fail_code
     neg     eax
@@ -875,6 +879,42 @@ kernel_main:
 .install_done:
     mov     edi, 1
     lea     rsi, [rel msg_install_done]
+    call    write_cstr
+    jmp     .repl_loop
+
+    ; /apt update [base-url] | /apt upgrade - HTTPS self-update
+.chk_apt:
+    mov     rdi, r12
+    lea     rsi, [rel cmd_apt]
+    call    cmd_eq_or_args
+    test    eax, eax
+    jz      .chk_ext
+    test    rdx, rdx
+    jz      .apt_usage
+    mov     rbx, rdx
+    mov     rdi, rbx
+    lea     rsi, [rel cmd_apt_update]
+    call    cmd_eq_or_args
+    test    eax, eax
+    jz      .apt_try_upgrade
+    mov     dil, VGA_ATTR_CYAN
+    call    vga_set_color
+    mov     rdi, rdx
+    call    apt_update
+    jmp     .repl_loop
+.apt_try_upgrade:
+    mov     rdi, rbx
+    lea     rsi, [rel cmd_apt_upgrade]
+    call    cmd_eq_or_args
+    test    eax, eax
+    jz      .apt_usage
+    mov     dil, VGA_ATTR_CYAN
+    call    vga_set_color
+    call    apt_upgrade
+    jmp     .repl_loop
+.apt_usage:
+    mov     edi, 1
+    lea     rsi, [rel msg_apt_usage]
     call    write_cstr
     jmp     .repl_loop
 
@@ -3011,18 +3051,19 @@ msg_repl_help:  db "Chat: /new /sessions /use N /status /tokens"
 %if TLOG
                 db " /tlog"
 %endif
-                db " /more /clear /think /nothink /bench /clock /turbo /net /fetch URL /disks /install /halt /reboot /help", 10
+                db " /more /clear /think /nothink /bench /clock /turbo /net /fetch URL /disks /install /apt /halt /reboot /help", 10
 %else
 msg_repl_help:  db "Interactive Bare-Metal Chat (/status, /tokens"
 %if TLOG
                 db ", /tlog"
 %endif
-                db ", /more, /clear, /new, /think, /nothink, /bench, /clock, /turbo, /net, /fetch URL, /disks, /install, /halt, /reboot, /help)", 10
+                db ", /more, /clear, /new, /think, /nothink, /bench, /clock, /turbo, /net, /fetch URL, /disks, /install, /apt, /halt, /reboot, /help)", 10
 %endif
                 db "/clock reports TSC vs effective MHz;  /turbo on|off enables or parks turbo/HWP", 10
                 db "/fetch http[s]://host[:port]/path downloads a page over the e1000 NIC (TLS 1.3 for https)", 10
                 db "/net prints NIC link speed, MAC and the current IPv4/gateway/DNS configuration", 10
                 db "/disks lists AHCI disks and partitions;  /install <disk> writes the OS (destroys the disk)", 10
+                db "/apt update|upgrade updates the installed kernel over HTTPS with SHA-256 verification", 10
                 db "Ctrl-R or a serial BREAK reboots at any time, even mid-generation", 10, 0
 msg_repl_prompt: db 10, "asm-llm> ", 0
 msg_chat_cleared: db "[chat] history cleared (ctx=0/", 0
@@ -3124,10 +3165,14 @@ cmd_net:        db "/net", 0
 cmd_cryptotest: db "/cryptotest", 0
 cmd_disks:      db "/disks", 0
 cmd_install:    db "/install", 0
+cmd_apt:        db "/apt", 0
+cmd_apt_update: db "update", 0
+cmd_apt_upgrade:db "upgrade", 0
 cmd_yes:        db "yes", 0
 os_version_str: db "0.5.0", 0
 msg_disks_none: db "[disks] no AHCI controller or disk found", 10, 0
 msg_install_usage: db "Usage: /install <disk>   (then repeat with 'yes' to confirm)", 10, 0
+msg_apt_usage: db "Usage: /apt update [base-url]  |  /apt upgrade", 10, 0
 msg_install_bad_idx: db "[install] no such disk; run /disks", 10, 0
 msg_install_warn: db "[install] ERASE disk ", 0
 msg_install_warn2: db ": ", 0

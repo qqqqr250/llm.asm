@@ -30,6 +30,7 @@ extern tls_rx_feed
 extern tls_active
 
 global net_fetch
+global net_download
 global net_init
 global net_print_info
 global net_tcp_send_data
@@ -190,6 +191,11 @@ http_last_ms:       resq 1
 http_hdr_done:      resb 1
 http_error:         resb 1
 http_done:          resb 1
+
+; Download capture: when set, the body is copied here instead of printed.
+http_capture_ptr:   resq 1
+http_capture_cap:   resq 1
+http_capture_len:   resq 1
 
 net_sum:            resq 1
 
@@ -2632,6 +2638,8 @@ net_http_parse_status:
 net_http_body:
     push    rbx
     push    r12
+    push    r13
+    push    r14
     mov     r12, rdi
     mov     ebx, esi
     mov     eax, [rel http_status]
@@ -2642,7 +2650,10 @@ net_http_body:
 .notok:
     mov     byte [rel http_error], 1
 .ok:
-    ; Never write more than the remaining body budget, whatever the caller says.
+    mov     r13, [rel http_capture_ptr]
+    test    r13, r13
+    jnz     .capture
+    ; ---- print mode: never write more than 256 KiB ----
     mov     eax, 262144
     sub     eax, [rel http_body_len]
     jbe     .done
@@ -2654,6 +2665,27 @@ net_http_body:
     mov     esi, ebx
     call    console_write
     add     dword [rel http_body_len], ebx
+    jmp     .after
+
+.capture:
+    ; ---- capture mode: copy into the caller's buffer, honouring its capacity ----
+    mov     rax, [rel http_capture_cap]
+    sub     rax, [rel http_capture_len]
+    jbe     .done                   ; buffer full: drop the remainder
+    cmp     ebx, eax
+    jbe     .cap_ok
+    mov     ebx, eax
+.cap_ok:
+    mov     rdi, r13
+    add     rdi, [rel http_capture_len]
+    mov     rsi, r12
+    mov     ecx, ebx
+    rep movsb
+    mov     eax, ebx
+    add     [rel http_capture_len], rax
+    add     dword [rel http_body_len], ebx
+
+.after:
     call    net_now_ms
     mov     [rel http_last_ms], rax
     mov     eax, [rel http_content_len]
@@ -2663,6 +2695,8 @@ net_http_body:
     jb      .done
     mov     byte [rel http_done], 1
 .done:
+    pop     r14
+    pop     r13
     pop     r12
     pop     rbx
     ret
@@ -3154,6 +3188,39 @@ net_fetch:
     mov     eax, -1
 .done:
     pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbx
+    ret
+
+; ----------------------------------------------------------------------------
+; int net_download(rdi=url, rsi=buf, rdx=cap) -> bytes written, or negative
+; Like net_fetch, but streams the response body into buf (no console echo).
+; The returned count is exact for responses that fit in cap; a full buffer is
+; reported as cap (the bytes past it are dropped).
+; ----------------------------------------------------------------------------
+net_download:
+    push    rbx
+    push    r12
+    push    r13
+    push    r14
+    mov     r12, rsi
+    mov     r13, rdx
+    mov     qword [rel http_capture_len], 0
+    mov     [rel http_capture_cap], rdx
+    mov     [rel http_capture_ptr], rsi
+    call    net_fetch
+    mov     r14d, eax
+    mov     qword [rel http_capture_ptr], 0
+    mov     qword [rel http_capture_cap], 0
+    test    r14d, r14d
+    js      .err
+    mov     eax, [rel http_capture_len]
+    jmp     .out
+.err:
+    mov     eax, r14d
+.out:
     pop     r14
     pop     r13
     pop     r12

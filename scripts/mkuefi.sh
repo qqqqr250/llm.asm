@@ -17,7 +17,7 @@ MODEL="${1:?usage: mkuefi.sh <model.asmbin> <out.img> [cmdline]}"
 OUT_IMG="${2:?missing output disk image path}"
 CMDLINE="${3:-}"
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-KERNEL="$ROOT/build/os/asm-llm-os.elf64"
+KERNEL="${ASML_OS_ELF:-$ROOT/build/os/asm-llm-os.elf64}"
 LOADER="$ROOT/build/uefi/BOOTX64.EFI"
 OVMF="${OVMF:-/usr/share/ovmf/OVMF.fd}"
 

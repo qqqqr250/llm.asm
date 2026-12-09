@@ -150,6 +150,88 @@ qm terminal 250
 
 ---
 
+## OS Installation (`/install`) and Self-Update (`/apt`)
+
+The bootable OS is relocatable: an installed system is a FAT32 EFI System Partition
+holding `\EFI\BOOT\BOOTX64.EFI`, `\LLM\KERNEL.ELF`, `\LLM\CMDLINE.TXT`, `\LLM\VERSION.TXT`
+and `\LLM\MODEL.000 ...` (2 GiB chunks), and a boot handoff (`uefi_handoff.inc` v2) that
+transports the raw kernel and loader image across the firmware -> loader -> kernel
+transition in RAM. Everything after boot is just a FAT32 volume, so the same code installs
+to and updates any GPT ESP disk it finds.
+
+### Option A: Install onto a real PC disk from a USB installer image
+
+`scripts/mkuefi.sh` builds the **installer USB image**: a raw UEFI boot disk holding the
+loader, the kernel and the model (the same payload a UEFI boot takes from RAM), so the
+source and target share one FAT32 implementation. Put it on a FAT32 USB stick:
+
+```bash
+make install-usb INSTALL_MODEL=models/qwen3-0.6b-q8_0.asmbin
+```
+
+Then on the target machine:
+
+1. Boot the USB stick via UEFI (the fallback `\EFI\BOOT\BOOTX64.EFI` path, Secure Boot off).
+2. The kernel runs `/install <disk>`; it prints the plan (GPT layout, partition size,
+   minimum capacity) and asks for confirmation.
+3. Repeat with `/install <disk> yes` to confirm.
+
+`/install <disk> yes` writes the ESP (`\EFI\BOOT\BOOTX64.EFI`, `\LLM\*`) onto the selected
+AHCI disk, destroying its previous contents, and verifies the critical files before
+reporting success.
+
+### Option B: Self-update over HTTPS (`/apt`)
+
+```bash
+# 1. Fetch the package index (default: the latest published GitHub Release download dir)
+/apt update [base-url]
+
+# 2. Compare with the installed version and install only newer packages
+/apt upgrade
+
+# 3. Reboot to run the newly installed kernel
+```
+
+The index is one package per line (comments and blank lines allowed):
+
+```text
+<esp-path> <size> <sha256> <version> <url-path>
+```
+
+Example:
+
+```text
+\LLM\KERNEL.ELF 32572 3f2ac1e2b0d4... 0.5.1 /KERNEL.ELF
+```
+
+- `<size>` and `<sha256>` are checked before anything is written; the downloaded bytes
+  go to kernel RAM first, are hashed, written to an `APT.NEW` temp file, re-read and re-hashed
+  over the FAT32 volume, and only then atomically renamed over the final name (same-directory
+  rename of `<esp-path>` -> `APT.NEW`).
+- `\LLM\VERSION.TXT` is bumped for the kernel package, so the next `/apt upgrade` compares
+  against a fresh version.
+- HTTPS uses the built-in TLS 1.3 client (see [Console networking](#console-networking)); the
+  chain is not verified, so compare the printed leaf-certificate SHA-256 fingerprint out of
+  band. Plain HTTP works too for LAN/local mirrors.
+
+### Package index contract
+
+`/apt update <base>` fetches `<base>/index.txt`. Each line maps a relocatable package path
+back to the bytes it must have:
+
+```text
+<esp-path> <size> <sha256> <version> <url-path>
+```
+
+`<esp-path>` is the in-system file path (backslashes), `<size>` the exact byte count, `<sha256>`
+the lowercase hex SHA-256 of the file content, `<version>` a dotted version string compared
+with `str_eq` against the installed `\LLM\VERSION.TXT`, and `<url-path>` the URL path component
+appended to `<base>` (e.g. `/KERNEL.ELF` for a flat release download, or `/LLM/KERNEL.ELF` for a
+tree mirror). Only packages whose version is strictly newer than installed are downloaded; the
+kernel itself is always re-versioned through the same write path.
+
+---
+
 ## Interactive Multi-Turn Chat & Kernel Cmdline
 
 ### Interactive Console (`asm-llm>`)
@@ -181,6 +263,9 @@ greater than one. In single-session builds `/new` is an alias for `/clear`.
 | `/new` | Multi-session builds: allocate a fresh isolated session and switch to it. Single-session builds: same as `/clear` |
 | `/sessions` | List active sessions with their position and KV blocks, plus pool usage (multi-session builds only) |
 | `/use N` | Switch to active session `N` (multi-session builds only) |
+| `/install <disk> [yes]` | GPT + FAT32 install to a target AHCI disk (`/disks` indexes). Two-step: `/install <disk>` lists the plan and asks for confirmation, `/install <disk> yes` writes the ESP (`\EFI\BOOT\BOOTX64.EFI`, `\LLM\KERNEL.ELF`, `\LLM\CMDLINE.TXT`, `\LLM\VERSION.TXT`, `\LLM\MODEL.000...`) onto the target disk, destroying its previous contents. Requires the UEFI boot handoff payload (`g_uefi_limg_*`) |
+| `/apt update [base-url]` | Fetch the package index (`<base-url>/index.txt`) over the `/fetch` network stack into kernel RAM; default base is `https://github.com/qqqqr250/llm.asm/releases/latest/download` |
+| `/apt upgrade` | Walk the cached index, download + SHA-256-verify + install each package newer than the installed version, then bump `\LLM\VERSION.TXT`. Writes go to an `APT.NEW` temp file that is re-read and re-hashed before an atomic same-directory rename replaces the final file, so a corrupt transfer never clobbers a working kernel |
 | `/halt` or `/quit` | Trigger clean ACPI S5 poweroff |
 | `/reboot` | Hard reset: `0xCF9 <- 0x02, 0x06, 0x0E` first, then 8042 pulse if present (skipped if port `0x64` reads `0xFF` or stays full), then triple fault. Serial markers: `rst:cf9`, `rst:kbc`, `rst:tf`. |
 | `Ctrl-R` or serial BREAK | Same hard reset, works at any time over COM1, including mid-prefill/mid-generation (polled once per token) |

@@ -137,6 +137,13 @@ OS_AFLAGS  += -DQWEN35=1
 endif
 OS_LDFLAGS := -m elf_x86_64 -T $(P2_DIR)/linker.ld --gc-sections -s -z max-page-size=0x1000 -z noexecstack
 
+# UEFI installer image: FAT32 ESP with BOOTX64.EFI + kernel + model, booted from USB
+# then installs itself (via the UEFI handoff payload) onto an internal disk.
+UEFI_BUILD    := $(BUILD)/uefi
+UEFI_LOADER   := $(UEFI_BUILD)/BOOTX64.EFI
+INSTALL_USB   ?= $(BUILD)/asm-llm-os-install.img
+INSTALL_MODEL ?= $(BUILD)/fake.asmbin
+
 OS_OBJS := \
 	$(OS_BUILD)/boot.o \
 	$(OS_BUILD)/drivers.o \
@@ -159,7 +166,8 @@ OS_OBJS := \
 	$(OS_BUILD)/xhci_drivers_hid.o \
 	$(OS_BUILD)/disk.o \
 	$(OS_BUILD)/fat.o \
-	$(OS_BUILD)/install.o
+	$(OS_BUILD)/install.o \
+	$(OS_BUILD)/apt.o
 ifeq ($(TLOG),1)
 OS_OBJS += $(OS_BUILD)/tlog.o $(OS_BUILD)/tlogcmd.o
 endif
@@ -179,7 +187,7 @@ TRAIN_OBJS := \
 	$(TRAIN_BUILD)/tui.o \
 	$(TRAIN_BUILD)/main.o
 
-.PHONY: all inference test-math test-q4 test-q8r check os os-qwen35 os-check os-iso os-iso-dual os-run isa-check train train-check check-all export-check qwen3-8b-check pretok-check long-prompt-check clean
+.PHONY: all inference test-math test-q4 test-q8r check os os-qwen35 os-check os-iso os-iso-dual os-run isa-check train train-check check-all export-check qwen3-8b-check pretok-check long-prompt-check clean install-usb uefi-loader
 
 all: inference $(TEST) os train
 
@@ -292,6 +300,19 @@ os: $(OS_ELF)
 
 os-qwen35:
 	$(MAKE) os MODEL_ARCH=qwen35
+
+uefi-loader: $(UEFI_LOADER)
+
+$(UEFI_BUILD):
+	mkdir -p $(UEFI_BUILD)
+
+$(UEFI_LOADER): $(P2_DIR)/uefi_loader.asm $(P2_DIR)/uefi_handoff.inc | $(UEFI_BUILD)
+	nasm -f bin -w+all -I$(P2_DIR)/ -I$(SHARED_DIR)/ $(P2_DIR)/uefi_loader.asm -o $@
+
+# Installer USB image (bootable UEFI ESP with the install payload: loader+kernel+model).
+# Usage: make install-usb INSTALL_MODEL=/path/to/model.asmbin
+install-usb: $(OS_ELF64) $(UEFI_LOADER) scripts/mkuefi_img.py
+	bash scripts/mkuefi.sh "$(INSTALL_MODEL)" "$(INSTALL_USB)" "$(CMDLINE)"
 
 os-check: $(OS_ELF)
 	ls -la $(OS_ELF)
