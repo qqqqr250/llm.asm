@@ -232,7 +232,11 @@ the lowercase hex SHA-256 of the file content, `<version>` a dotted version stri
 with `str_eq` against the installed `\LLM\VERSION.TXT`, and `<url-path>` the URL path component
 appended to `<base>` (e.g. `/KERNEL.ELF` for a flat release download, or `/LLM/KERNEL.ELF` for a
 tree mirror). Packages whose version string already equals the installed one are skipped; the
-kernel itself is always re-versioned through the same write path.
+kernel itself is always re-versioned through the same write path. Because the index version is
+the release tag while the installed version is the kernel's `os_version_str`, the release
+workflow refuses to publish a tag whose version differs from `os_version_str` in
+`02-baremetal-os/kernel.asm` — a permanent mismatch would make every `/apt upgrade` reinstall
+the same kernel.
 
 ---
 

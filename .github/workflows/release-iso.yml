@@ -24,6 +24,21 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
+      - name: Verify the kernel version matches the tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          # The /apt index version is this tag, but "installed" is whatever the
+          # kernel wrote to \LLM\VERSION.TXT from os_version_str. If the two
+          # drift, /apt upgrade reinstalls the same kernel on every run.
+          KV=$(sed -nE 's/^os_version_str:[[:space:]]*db[[:space:]]*"([^"]+)".*$/\1/p' 02-baremetal-os/kernel.asm)
+          VER="${GITHUB_REF_NAME#v}"
+          echo "tag:            $VER"
+          echo "os_version_str: $KV"
+          if [ -z "$KV" ] || [ "$KV" != "$VER" ]; then
+            echo "::error::02-baremetal-os/kernel.asm os_version_str ('$KV') does not match tag '$VER'; /apt would reinstall on every upgrade"
+            exit 1
+          fi
+
       - name: Install toolchain
         run: |
           sudo apt-get update
