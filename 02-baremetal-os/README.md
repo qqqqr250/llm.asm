@@ -214,7 +214,9 @@ Example:
   against a fresh version.
 - HTTPS uses the built-in TLS 1.3 client (see [Console networking](#console-networking)); the
   chain is not verified, so compare the printed leaf-certificate SHA-256 fingerprint out of
-  band. Plain HTTP works too for LAN/local mirrors.
+  band. Plain HTTP works too for LAN/local mirrors. HTTP 301/302/303/307/308 redirects are
+  followed (up to 4 hops), which is how the default GitHub release URL reaches its signed CDN
+  object; the redirect body is never written to the console or into the download buffer.
 
 ### Package index contract
 
@@ -229,7 +231,7 @@ back to the bytes it must have:
 the lowercase hex SHA-256 of the file content, `<version>` a dotted version string compared
 with `str_eq` against the installed `\LLM\VERSION.TXT`, and `<url-path>` the URL path component
 appended to `<base>` (e.g. `/KERNEL.ELF` for a flat release download, or `/LLM/KERNEL.ELF` for a
-tree mirror). Only packages whose version is strictly newer than installed are downloaded; the
+tree mirror). Packages whose version string already equals the installed one are skipped; the
 kernel itself is always re-versioned through the same write path.
 
 ---
