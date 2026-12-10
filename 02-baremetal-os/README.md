@@ -182,6 +182,30 @@ Then on the target machine:
 AHCI disk, destroying its previous contents, and verifies the critical files before
 reporting success.
 
+#### Ventoy
+
+A Ventoy stick doubles as the installer medium as-is: copy `asm-llm-os-installer.img` to
+the stick's data partition and pick it in the Ventoy menu (no extra key needed; Ctrl+D
+memdisk mode works too). Ventoy loads the whole image
+into RAM and exposes it as a disk, so the loader still finds `\LLM\*` on the volume it was
+loaded from and `/install` behaves exactly as above. This was verified end to end in QEMU
+(q35, AHCI, UEFI) on Ventoy 1.1.07 and 1.1.19 with the published image: select the image,
+`/disks`, `/install <disk>`, `/install <disk> yes`, power off, remove the stick, boot the
+installed disk, `/apt update` reaches the release index over HTTPS.
+
+Two size limits apply, because the image is copied into RAM whole:
+
+- Ventoy memdisk is meant for images below about 1 GiB. The published installer image is
+  ~626 MiB, so it fits; an image built around a larger model (Qwen3-8B is ~8.7 GB) does
+  not. For large models use Option A instead (write the image to the stick directly) or
+  a USB stick that is not a Ventoy volume.
+- Leave room for the model in RAM: the image already contains it, but the kernel needs its
+  own heap on top. Treat ~2 GiB as the floor and 4 GiB as comfortable.
+
+The `.iso` from `make os-iso` is run-only under Ventoy: it boots the OS, but `/install`
+needs the loader handoff that only the raw `.img` path provides, so it answers
+`IE_NO_PAYLOAD`.
+
 ### Option B: Self-update over HTTPS (`/apt`)
 
 ```bash
