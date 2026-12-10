@@ -174,7 +174,7 @@ make install-usb INSTALL_MODEL=models/qwen3-0.6b-q8_0.asmbin
 Then on the target machine:
 
 1. Boot the USB stick via UEFI (the fallback `\EFI\BOOT\BOOTX64.EFI` path, Secure Boot off).
-2. The kernel runs `/install <disk>`; it prints the plan (GPT layout, partition size,
+2. Run `/install <disk>`; it prints the plan (GPT layout, partition size,
    minimum capacity) and asks for confirmation.
 3. Repeat with `/install <disk> yes` to confirm.
 
@@ -188,7 +188,7 @@ reporting success.
 # 1. Fetch the package index (default: the latest published GitHub Release download dir)
 /apt update [base-url]
 
-# 2. Compare with the installed version and install only newer packages
+# 2. Install every package whose version differs from the installed one
 /apt upgrade
 
 # 3. Reboot to run the newly installed kernel
@@ -203,7 +203,7 @@ The index is one package per line (comments and blank lines allowed):
 Example:
 
 ```text
-\LLM\KERNEL.ELF 32572 3f2ac1e2b0d4... 0.5.1 /KERNEL.ELF
+\LLM\KERNEL.ELF 107552 be9a26dd4bf643dde750ff923ee285822a8d4c44a0463852f4b8d330472dbbde 0.5.1 /KERNEL.ELF
 ```
 
 - `<size>` and `<sha256>` are checked before anything is written; the downloaded bytes
