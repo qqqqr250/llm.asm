@@ -109,6 +109,12 @@ global tcp_done
 %define TF_PSH  0x08
 %define TF_ACK  0x10
 
+; GitHub front-end responses carry ~6 KiB of headers; CDN redirect targets
+; (release-assets.githubusercontent.com/...) are ~900 bytes long.
+%define HTTP_HDR_CAP    16384
+%define HTTP_PATH_CAP   1024
+%define HTTP_LOC_CAP    1024
+
 ; --- Net globals ---
 section .bss
 
@@ -149,10 +155,11 @@ net_dns_query:      resb 512
 net_dns_buf:        resb 600
 net_pseudo:         resb 16
 net_tcp_buf:        resb 1600
-net_http_req:       resb 768
-net_http_hdr:       resb 4096
+net_http_req:       resb 2048
+net_http_hdr:       resb HTTP_HDR_CAP
 net_url_host:       resb 128
-net_url_path:       resb 256
+net_url_path:       resb HTTP_PATH_CAP
+http_location:      resb HTTP_LOC_CAP
 
 ; --- ARP/DHCP/DNS/TCP/HTTP state ---
 net_dest_ip:        resd 1
@@ -191,6 +198,7 @@ http_last_ms:       resq 1
 http_hdr_done:      resb 1
 http_error:         resb 1
 http_done:          resb 1
+http_redir_n:       resd 1
 
 ; Download capture: when set, the body is copied here instead of printed.
 http_capture_ptr:   resq 1
@@ -214,6 +222,7 @@ msg_net_static:     db "[net] DHCP timeout: static 10.0.2.15/24 gw 10.0.2.2 dns 
 msg_net_conn:       db "[net] TCP connected", 10, 0
 msg_net_http:       db 10, "[net] HTTP ", 0
 msg_net_bytes:      db " bytes", 10, 0
+msg_net_redir:      db "[net] redirect to ", 0
 msg_net_err_url:    db "[net] usage: /fetch http[s]://host[:port]/path", 10, 0
 msg_net_err_tls:    db "[net] TLS handshake failed", 10, 0
 msg_net_err_nic:    db "[net] NIC init failed", 10, 0
@@ -245,6 +254,9 @@ str_accept:         db "Accept: */*", 13, 10, 0
 str_connection:     db "Connection: close", 13, 10, 0
 str_crlf:           db 13, 10, 0
 str_clen:           db "content-length:", 0
+str_location:       db "location:", 0
+str_https:          db "https://", 0
+str_http:           db "http://", 0
 str_comma:          db ", ", 0
 
 net_pci_ids:        dd 0x100E, 0x10D3, 0x100F, 0x1004, 0x153A, 0x15A3
@@ -2650,6 +2662,15 @@ net_http_body:
 .notok:
     mov     byte [rel http_error], 1
 .ok:
+    ; A 3xx response is a redirect: keep the body out of the console and of
+    ; any download buffer, but still count it so Content-Length completes.
+    cmp     eax, 300
+    jb      .store
+    cmp     eax, 400
+    jae     .store
+    add     dword [rel http_body_len], ebx
+    jmp     .after
+.store:
     mov     r13, [rel http_capture_ptr]
     test    r13, r13
     jnz     .capture
@@ -2782,7 +2803,7 @@ net_http_rx:
     jne     .body
 
     mov     eax, [rel http_hdr_len]
-    mov     ecx, 4096
+    mov     ecx, HTTP_HDR_CAP
     sub     ecx, eax
     cmp     ecx, r13d
     jbe     .space_ok
@@ -2803,6 +2824,10 @@ net_http_rx:
     call    net_http_clen
     mov     [rel http_content_len], eax
     mov     byte [rel http_hdr_done], 1
+    test    eax, eax
+    jnz     .clen_nonzero
+    mov     byte [rel http_done], 1      ; Content-Length: 0 - no body follows
+.clen_nonzero:
     mov     ecx, [rel http_hdr_len]
     sub     ecx, r15d
     jbe     .done                       ; no body (or bogus offset)
@@ -2812,7 +2837,7 @@ net_http_rx:
     call    net_http_body
     jmp     .done
 .hdr_more:
-    cmp     dword [rel http_hdr_len], 4096
+    cmp     dword [rel http_hdr_len], HTTP_HDR_CAP
     jb      .done
     mov     byte [rel http_error], 1
     mov     byte [rel http_done], 1
@@ -2911,6 +2936,117 @@ net_init:
     xor     eax, eax
     ret
 
+; ----------------------------------------------------------------------------
+; int net_http_location(void) -> eax 1 when a usable Location header exists
+; Copies the target into http_location. Absolute URLs are used verbatim;
+; a site-relative path is expanded with the current scheme and host.
+; ----------------------------------------------------------------------------
+net_http_location:
+    push    rbx
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+
+    mov     r13d, [rel http_hdr_len]
+    lea     r12, [rel net_http_hdr]
+    xor     r14d, r14d
+.scan:
+    mov     eax, r13d
+    sub     eax, 10                 ; need "\nlocation:" plus a value byte
+    cmp     eax, r14d
+    jb      .none
+    cmp     byte [r12 + r14], 10
+    jne     .next
+    lea     rbx, [r12 + r14 + 1]
+    lea     rdi, [rel str_location]
+    mov     rsi, rbx
+    mov     ecx, 9
+.cmp:
+    mov     al, [rsi]
+    or      al, 0x20
+    cmp     al, [rdi]
+    jne     .next
+    inc     rsi
+    inc     rdi
+    dec     ecx
+    jnz     .cmp
+    add     rbx, 9
+.skip_ws:
+    cmp     byte [rbx], ' '
+    je      .ws
+    cmp     byte [rbx], 9
+    jne     .value
+.ws:
+    inc     rbx
+    jmp     .skip_ws
+.value:
+    lea     rdi, [rel http_location]
+    cmp     byte [rbx], '/'
+    je      .relative
+    mov     eax, [rbx]
+    cmp     eax, 0x70747468         ; "http"
+    jne     .none
+    mov     al, [rbx + 4]
+    cmp     al, ':'
+    je      .copy
+    cmp     al, 's'
+    jne     .none
+    cmp     byte [rbx + 5], ':'
+    jne     .none
+    jmp     .copy
+.relative:
+    lea     rsi, [rel str_http]
+    cmp     byte [rel net_https], 0
+    je      .rel_scheme
+    lea     rsi, [rel str_https]
+.rel_scheme:
+    call    net_copyz
+    mov     rdi, rax
+    lea     rsi, [rel net_url_host]
+    call    net_copyz
+    mov     rdi, rax
+    movzx   eax, word [rel net_url_port]
+    cmp     eax, 80
+    je      .copy
+    cmp     eax, 443
+    jne     .none                   ; relative target on a custom port: give up
+.copy:
+    xor     ecx, ecx
+.copy_loop:
+    mov     al, [rbx]
+    test    al, al
+    jz      .copy_done
+    cmp     al, 13
+    je      .copy_done
+    cmp     al, 10
+    je      .copy_done
+    cmp     ecx, HTTP_LOC_CAP - 1
+    jae     .none
+    mov     [rdi], al
+    inc     rdi
+    inc     rbx
+    inc     ecx
+    jmp     .copy_loop
+.copy_done:
+    mov     byte [rdi], 0
+    test    ecx, ecx
+    jz      .none
+    mov     eax, 1
+    jmp     .out
+.next:
+    inc     r14d
+    jmp     .scan
+.none:
+    xor     eax, eax
+.out:
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbx
+    ret
+
 ; int net_fetch(const char *url) -> eax 0 ok / -1 error
 net_fetch:
     push    rbx
@@ -2920,6 +3056,8 @@ net_fetch:
     push    r15
 
     mov     r12, rdi
+    mov     dword [rel http_redir_n], 0
+.parse_url:
     mov     byte [rel net_https], 0
     mov     byte [rel tls_active], 0
 
@@ -3011,8 +3149,10 @@ net_fetch:
     mov     [rdi + rcx], al
     inc     ecx
     inc     r13
-    cmp     ecx, 255
+    cmp     ecx, HTTP_PATH_CAP - 1
     jb      .path_loop
+    cmp     byte [r13], 0
+    jne     .err_url
 .path_done:
     mov     byte [rdi + rcx], 0
 
@@ -3139,6 +3279,29 @@ net_fetch:
     call    write_u64
     lea     rdi, [rel msg_net_bytes]
     call    console_write_cstr
+
+    ; Follow 301/302/303/307/308 redirects (GitHub release URLs point at a
+    ; signed CDN object). Bounded to avoid redirect loops.
+    mov     eax, [rel http_status]
+    cmp     eax, 300
+    jb      .no_redir
+    cmp     eax, 400
+    jae     .no_redir
+    cmp     dword [rel http_redir_n], 4
+    jae     .err_http
+    call    net_http_location
+    test    eax, eax
+    jz      .err_http
+    inc     dword [rel http_redir_n]
+    lea     r12, [rel http_location]
+    lea     rdi, [rel msg_net_redir]
+    call    console_write_cstr
+    mov     rdi, r12
+    call    console_write_cstr
+    mov     edi, 10
+    call    console_putc
+    jmp     .parse_url
+.no_redir:
 
     cmp     byte [rel http_error], 0
     jne     .err_http

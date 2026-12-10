@@ -127,6 +127,7 @@ apt_build_index_url:
     inc     rsi
     jmp     .lp
 .tail:
+    mov     byte [rsi], 0           ; terminate the copied base before appending
     mov     rdi, rbx
 .find:
     cmp     byte [rdi], 0
