@@ -3012,7 +3012,11 @@ net_http_location:
     cmp     eax, 443
     jne     .none                   ; relative target on a custom port: give up
 .copy:
-    xor     ecx, ecx
+    ; Bound the whole destination: the site-relative branch has already
+    ; written "scheme://host" at http_location, so start counting from there.
+    mov     rcx, rdi
+    lea     rax, [rel http_location]
+    sub     rcx, rax
 .copy_loop:
     mov     al, [rbx]
     test    al, al
