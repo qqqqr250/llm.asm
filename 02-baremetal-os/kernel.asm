@@ -3181,7 +3181,7 @@ cmd_apt:        db "/apt", 0
 cmd_apt_update: db "update", 0
 cmd_apt_upgrade:db "upgrade", 0
 cmd_yes:        db "yes", 0
-os_version_str: db "0.5.1", 0
+os_version_str: db "0.5.2", 0
 msg_disks_none: db "[disks] no AHCI controller or disk found", 10, 0
 msg_install_usage: db "Usage: /install <disk>   (then repeat with 'yes' to confirm)", 10, 0
 msg_apt_usage: db "Usage: /apt update [base-url]  |  /apt upgrade", 10, 0
