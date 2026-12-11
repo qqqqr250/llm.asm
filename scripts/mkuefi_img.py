@@ -35,6 +35,8 @@ AUTO_MAX_CLUSTERS = 4_000_000    # keep the FAT itself small (~16 MiB) on auto
 MAX_SPC = 64                     # 32 KiB clusters (Windows-friendly upper bound)
 EOC = 0x0FFFFFFF
 DEFAULT_CHUNK = 2 << 30          # 2 GiB: far from any signed-32-bit edge
+VENTOY_MEMDISK_MIB = 1024        # Ventoy loads a .img into RAM whole (see README)
+
 FAT32_MAX_FILE = (4 << 30) - 1
 ZERO_BLOCK = 1 << 20
 
@@ -260,9 +262,15 @@ def main():
             if n.name.startswith("MODEL."):
                 print(f"  {n.name}: {n.size:,} B")
 
-    print(f"[mkuefi_img] {args.out}: {disk_sectors * SECTOR / 2**20:.2f} MiB, "
+    size_mib = disk_sectors * SECTOR / 2**20
+    print(f"[mkuefi_img] {args.out}: {size_mib:.2f} MiB, "
           f"FAT32 {nclusters} clusters x {cluster} B, "
           f"model {model_size:,} B in {nchunks} chunk(s)")
+    if size_mib > VENTOY_MEMDISK_MIB:
+        print(f"[mkuefi_img] note: {size_mib:.0f} MiB is above Ventoy's "
+              f"~{VENTOY_MEMDISK_MIB} MiB memdisk limit, so a Ventoy stick cannot "
+              f"boot this image; write it straight to the stick instead "
+              f"(02-baremetal-os/README.md, \"Ventoy\")", file=sys.stderr)
 
 
 if __name__ == "__main__":
