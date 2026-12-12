@@ -7,7 +7,9 @@
 ; addresses directly. The e1000 BAR is remapped uncacheable on demand.
 ;
 ; Public entry points:
-;   int  net_init(void)                 -> eax = 1 ready / 0 absent
+;   int  net_init_e1000(void)           -> eax = 1 ready / 0 absent
+;     (file-local: a NET=1 build also links shared/net/netstack.asm, which owns
+;      the symbol `net_init` for the virtio path)
 ;   int  net_fetch(const char *url)     -> eax = 0 ok / -1 error
 ; ============================================================================
 
@@ -31,7 +33,6 @@ extern tls_active
 
 global net_fetch
 global net_download
-global net_init
 global net_print_info
 global net_tcp_send_data
 global net_http_rx
@@ -2913,8 +2914,8 @@ net_poll_once:
 ; Public: init + fetch
 ; ============================================================================
 
-; int net_init(void) -> eax 1 ready / 0 absent
-net_init:
+; int net_init_e1000(void) -> eax 1 ready / 0 absent
+net_init_e1000:
     cmp     byte [rel net_ready], 1
     je      .ok
     call    net_pci_find_e1000
@@ -3161,7 +3162,7 @@ net_fetch:
     mov     byte [rdi + rcx], 0
 
 .parsed:
-    call    net_init
+    call    net_init_e1000
     test    eax, eax
     jz      .err_nic
 
@@ -3476,7 +3477,7 @@ net_print_info:
     push    rbx
     push    r12
     push    r13
-    call    net_init
+    call    net_init_e1000
     test    eax, eax
     jz      .done
 
