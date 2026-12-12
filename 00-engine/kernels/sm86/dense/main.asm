@@ -9,12 +9,21 @@
 
 bits 64
 default rel
+%ifndef SSE2
+%define SSE2 0
+%endif
+%if SSE2
+%include "sse2_compat.inc"      ; x86-64 baseline build: VEX scalar forms -> SSE2
+%endif
 
 %include "constants.inc"
 
 extern sys_mmap_anon, sys_munmap
 extern gg_im_end, gg_newline, str_len
 extern kv_fp16
+%ifdef SASS_SM120
+extern pp_serial
+%endif
 extern gg_arch, gg_encode_prompt
 extern g_ctx
 extern g_gpu
@@ -355,6 +364,9 @@ _start:
 
 .set_serial:
     mov     qword [rel cfg_pp_serial], 1
+%ifdef SASS_SM120
+    mov     dword [rel pp_serial], 1    ; gpu_model_init: no split-K scratch
+%endif
     inc     rbx
     jmp     .arg_lp
 

@@ -45,6 +45,7 @@ global console_write_cstr
 global console_write_hex64
 global console_write_dec
 global console_readline
+global console_readline_checked
 global pic_remap_and_mask
 global pit_delay_us
 global timer_init
@@ -804,7 +805,15 @@ fb_console_putc:
 .bs:
     mov     eax, [rel fbc_col]
     test    eax, eax
-    jz      .ret
+    jnz     .bs_erase
+    cmp     dword [rel fbc_row], 0
+    je      .ret
+    dec     dword [rel fbc_row]
+    mov     eax, FBC_COLS
+    mov     ecx, SPLIT_COLS
+    cmp     dword [rel g_split_mode], 0
+    cmovne  eax, ecx
+.bs_erase:
     dec     eax
     mov     [rel fbc_col], eax
     mov     edi, eax
@@ -934,13 +943,24 @@ console_write_dec:
     pop     rbx
     ret
 
-; int64 console_readline(char *buf in rdi, uint64 max_len in rsi)
+; rdi = buffer, rsi = capacity including NUL. Returns stored length or -1 on Ctrl-D.
 console_readline:
+    mov     rdx, -1
+    jmp     console_readline_impl
+
+; Same arguments, but returns CONSOLE_LINE_TOO_LONG if the submitted line was truncated.
+console_readline_checked:
+    xor     edx, edx
+
+console_readline_impl:
     push    rbx
     push    r12
     push    r13
+    push    r14
+    sub     rsp, 8
     mov     r12, rdi
     lea     r13, [rsi - 1]
+    mov     r14, rdx                    ; excess bytes, or -1 for source input
     xor     ebx, ebx
 
 .poll:
@@ -975,7 +995,7 @@ console_readline:
     cmp     eax, 0x20
     jb      .poll
     cmp     rbx, r13
-    jae     .poll
+    jae     .full
 
     mov     [r12 + rbx], al
     inc     rbx
@@ -983,7 +1003,15 @@ console_readline:
     call    console_putc
     jmp     .poll
 
+.full:
+    test    r14, r14
+    js      .poll
+    inc     r14
+    jmp     .poll
+
 .got_bs:
+    test    r14, r14
+    jg      .bs_excess
     test    rbx, rbx
     jz      .poll
     dec     rbx
@@ -993,8 +1021,14 @@ console_readline:
     call    serial_putc
     mov     al, 8
     call    serial_putc
+    cmp     byte [r12 + rbx], 0x7E
+    ja      .poll
     mov     dil, 8
     call    fb_console_putc
+    jmp     .poll
+
+.bs_excess:
+    dec     r14
     jmp     .poll
 
 .got_cr:
@@ -1004,6 +1038,12 @@ console_readline:
     mov     edi, 10
     call    console_putc
     mov     rax, rbx
+    test    r14, r14
+    jle     .done
+    mov     rax, CONSOLE_LINE_TOO_LONG
+.done:
+    add     rsp, 8
+    pop     r14
     pop     r13
     pop     r12
     pop     rbx
@@ -1012,10 +1052,7 @@ console_readline:
 .got_eof:
     mov     byte [r12 + rbx], 0
     mov     rax, -1
-    pop     r13
-    pop     r12
-    pop     rbx
-    ret
+    jmp     .done
 
 ; ============================================================================
 ; 4. 8259 PIC Remap & Mask + PIT Ch2 / RDTSC + 1 kHz Local APIC Timer

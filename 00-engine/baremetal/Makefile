@@ -4,7 +4,13 @@ export TMPDIR := $(CURDIR)/build
 TARGET ?= nvidia-ga10x
 include ../targets/$(TARGET).mk
 
-DRV_DIR := drivers/$(GPU_DRIVER)
+# Ada (AD10x) shares the Ampere driver sources; only its PCI table lives in drivers/nvidia_ad10x.
+GPU_DRIVER_SRC ?= $(GPU_DRIVER)
+GSP_CHIP ?= GA102
+TARGET_DEFINES := $(filter -DGPU_TARGET_%,$(BAREMETAL_DEFINES))
+DRV_DIR := drivers/$(GPU_DRIVER_SRC)
+# SASS kernel pack directory; Ada (sm89) runs the binary-compatible sm86 pack.
+KERNEL_DIR := $(or $(GPU_KERNEL_DIR),$(GPU_ISA))
 GPU := r610_rpc radix3 vbios_fwsec gmmu_v2
 OBJECTS := $(addprefix build/,$(addsuffix .o,$(GPU)))
 FIRMWARE ?= $(GSP_FIRMWARE)
@@ -12,8 +18,9 @@ MODEL ?= /mnt/ssd/models/qwen3-0.6b/asm-q8_0/qwen3-0.6b-q8_0-fp16s.asmbin
 GGUF ?=
 ISO_OUT ?= build/llm-asm-$(TARGET).iso
 NVIDIA ?= build/open-gpu-kernel-modules-610.43.02
+NVPROBE := build/nvprobe
 
-.PHONY: all qwen35-efi iso media boot verify test-net clean fuzz fuzz-replay
+.PHONY: all qwen35-efi iso media boot verify test-net clean fuzz fuzz-replay nvprobe nvprobe-audit bmnet bmnet-test
 
 all: build/BOOTX64.EFI build/libgpu.so
 
@@ -23,8 +30,13 @@ build:
 build/manifest.inc: tests/fixtures.py $(MODEL) $(FIRMWARE) | build
 	python3 $< "$(MODEL)" "$(FIRMWARE)"
 
-build/ga102_blobs.inc: tests/extract_ga102_blobs.py | build
-	python3 $< "$(NVIDIA)" $@
+# Stamp so that switching TARGET (GA102 <-> AD102 bindata) regenerates the blobs and the EFI.
+build/.gsp-chip-$(GSP_CHIP): | build
+	rm -f build/.gsp-chip-*
+	touch $@
+
+build/ga102_blobs.inc: tests/extract_ga102_blobs.py build/.gsp-chip-$(GSP_CHIP) | build
+	python3 $< "$(NVIDIA)" $@ $(GSP_CHIP)
 
 NET_DEPS := $(wildcard hal/*.inc drivers/net_*/*.inc net/*.inc)
 OS_DEPS := $(wildcard os/*.inc)
@@ -34,14 +46,19 @@ build/nasm.flags: build/nasm.flags.force | build
 	@printf '%s\n' '$(NASMFLAGS)' > $@.tmp
 	@cmp -s $@ $@.tmp 2>/dev/null && rm -f $@.tmp || mv -f $@.tmp $@
 
-build/BOOTX64.EFI: loader.asm $(wildcard *.inc ui/*.inc $(DRV_DIR)/* tests/*.inc) $(NET_DEPS) build/manifest.inc build/ga102_blobs.inc build/nasm.flags
-	nasm -Wall -Werror $(NASMFLAGS) -f bin $< -o $@
+# The flat EFI loader uses intentional absolute relocations, including in its PE fixups.
+EFI_RELOC_FLAGS := -w-reloc-abs-dword -w-reloc-abs-qword
 
-qwen35/build/qwen35_bm.bin: qwen35/bm_qwen35_main.asm qwen35/bm_qwen35.ld $(wildcard ../kernels/$(GPU_ISA)/qwen35-moe/*.asm ../kernels/$(GPU_ISA)/qwen35-moe/*.inc)
-	$(MAKE) -C qwen35 GPU_ISA=$(GPU_ISA)
+build/BOOTX64.EFI: loader.asm $(wildcard *.inc ui/*.inc $(DRV_DIR)/* drivers/$(GPU_DRIVER)/* tests/*.inc) $(NET_DEPS) build/manifest.inc build/ga102_blobs.inc build/nasm.flags
+	nasm -Wall -Werror $(EFI_RELOC_FLAGS) $(TARGET_DEFINES) $(NASMFLAGS) -f bin $< -o $@
 
-build/BOOTX64_QWEN35.EFI: loader.asm $(wildcard *.inc ui/*.inc $(DRV_DIR)/* tests/*.inc) $(NET_DEPS) $(OS_DEPS) qwen35/build/qwen35_bm.bin build/manifest.inc build/ga102_blobs.inc build/nasm.flags
-	nasm -Wall -Werror $(BAREMETAL_DEFINES) $(NASMFLAGS) -f bin $< -o $@
+qwen35/build/qwen35_bm.bin: qwen35/Makefile qwen35/bm_qwen35_main.asm qwen35/bm_qwen35.ld \
+		../../shared/tokenizer.asm ../../shared/constants.inc \
+		$(wildcard ../kernels/$(KERNEL_DIR)/qwen35-moe/*.asm ../kernels/$(KERNEL_DIR)/qwen35-moe/*.inc)
+	$(MAKE) -C qwen35 GPU_ISA=$(KERNEL_DIR)
+
+build/BOOTX64_QWEN35.EFI: loader.asm $(wildcard *.inc ui/*.inc $(DRV_DIR)/* drivers/$(GPU_DRIVER)/* tests/*.inc) $(NET_DEPS) $(OS_DEPS) qwen35/build/qwen35_bm.bin build/manifest.inc build/ga102_blobs.inc build/nasm.flags
+	nasm -Wall -Werror $(EFI_RELOC_FLAGS) $(BAREMETAL_DEFINES) $(NASMFLAGS) -f bin $< -o $@
 
 qwen35-efi: build/BOOTX64_QWEN35.EFI
 
@@ -49,8 +66,98 @@ iso: build/BOOTX64_QWEN35.EFI
 	@if [ -z "$(GGUF)" ]; then echo "Usage: make iso GGUF=/path/to/model.gguf [PLE_GGUF=/path/to/ple.gguf] [TARGET=nvidia-ga10x] [ISO_OUT=out.iso]"; exit 1; fi
 	bash qwen35/pack_iso.sh "$(GGUF)" "$(ISO_OUT)" build/BOOTX64_QWEN35.EFI build/GSP.DAT "$(PLE_GGUF)"
 
-build/%.o: $(DRV_DIR)/%.asm $(DRV_DIR)/r610_structs.inc | build
-	nasm -Wall -Werror -f elf64 $< -o $@
+# TARGET_DEFINES selects the target's GSP signature section in radix3.asm; the chip stamp
+# rebuilds these objects when TARGET switches between GA102 and AD102.
+
+# Read-only GPU probe. One FAT image boots as El Torito media and as a GPT USB
+# disk, laid out like tests/media.sh. Per-directory nasm.flags tracks NASMFLAGS
+# so switching e.g. -DPROBE_VENDOR=... always rebuilds the EFI and images.
+nvprobe: $(NVPROBE)/nvprobe.iso $(NVPROBE)/nvprobe.img nvprobe-audit
+
+.PHONY: $(NVPROBE)/nasm.flags.force
+$(NVPROBE)/nasm.flags: $(NVPROBE)/nasm.flags.force
+	mkdir -p $(NVPROBE)
+	@printf '%s\n' '$(NASMFLAGS)' > $@.tmp
+	@cmp -s $@ $@.tmp 2>/dev/null && rm -f $@.tmp || mv -f $@.tmp $@
+
+$(NVPROBE)/BOOTX64.EFI: tests/nvprobe.asm efi_header.inc $(NVPROBE)/nasm.flags
+	mkdir -p $(NVPROBE)/optical
+	nasm -Werror $(NASMFLAGS) -f bin $< -o $@
+
+nvprobe-audit: $(NVPROBE)/BOOTX64.EFI tests/test_nvprobe_ro.py
+	python3 tests/test_nvprobe_ro.py $(NVPROBE)/BOOTX64.EFI "$(NASMFLAGS)"
+
+$(NVPROBE)/optical/esp.img: $(NVPROBE)/BOOTX64.EFI
+	rm -f $@
+	truncate -s 4M $@
+	mkfs.fat -F 12 -n NVPROBE $@ >/dev/null
+	mmd -i $@ ::/EFI ::/EFI/BOOT
+	mcopy -i $@ $< ::/EFI/BOOT/
+
+$(NVPROBE)/nvprobe.iso: $(NVPROBE)/optical/esp.img
+	xorriso -as mkisofs -quiet -V NVPROBE -e esp.img -no-emul-boot -o $@ $(NVPROBE)/optical
+
+$(NVPROBE)/nvprobe.img: $(NVPROBE)/optical/esp.img
+	rm -f $@
+	truncate -s 6M $@
+	sgdisk -o -n 1:2048:+4M -t 1:ef00 -c 1:NVPROBE $@ >/dev/null
+	dd if=$< of=$@ bs=1M seek=1 conv=notrunc status=none
+
+
+# Bare-metal network images (firmware UEFI SNP by default; IPXE_EFI is strictly opt-in for AQC113/I225-V).
+IPXE_EFI ?=
+
+.PHONY: build/ipxe.flag.force
+build/%/optical/ipxe.flag: build/ipxe.flag.force
+	mkdir -p $(@D)
+	@printf '%s\n' '$(IPXE_EFI)' > $@.tmp
+	@cmp -s $@ $@.tmp 2>/dev/null && rm -f $@.tmp || mv -f $@.tmp $@
+
+build/%/optical/esp.img: build/%/BOOTX64.EFI build/%/optical/ipxe.flag $(IPXE_EFI)
+	mkdir -p $(@D)
+	rm -f $@
+	truncate -s 4M $@
+	mkfs.fat -F 12 -n LLMASM $@ >/dev/null
+	mmd -i $@ ::/EFI ::/EFI/BOOT
+	mcopy -i $@ $< ::/EFI/BOOT/
+	@if [ -n "$(IPXE_EFI)" ]; then mmd -i $@ ::/EFI/NET && mcopy -i $@ $(IPXE_EFI) ::/EFI/NET/IPXE.EFI; fi
+
+build/%/boot.iso: build/%/optical/esp.img
+	xorriso -as mkisofs -quiet -V LLMASM -e esp.img -no-emul-boot -o $@ $(<D)
+
+build/%/boot.img: build/%/optical/esp.img
+	rm -f $@
+	truncate -s 6M $@
+	sgdisk -o -n 1:2048:+4M -t 1:ef00 -c 1:LLMASM $@ >/dev/null
+	dd if=$< of=$@ bs=1M seek=1 conv=notrunc status=none
+
+
+# M4a LAN API, network slice (bmnet.asm): net/ on a UEFI SNP, mock engine.
+BMNET_DEFS ?=
+BMNET_TAG ?=
+BMNET := build/bmnet$(BMNET_TAG)
+
+bmnet: $(BMNET)/boot.iso $(BMNET)/boot.img
+
+bmnet-test: $(BMNET)/boot.iso
+	python3 tests/net_qemu.py $< $(BMNET)/qemu.log --nic e1000 --rom --fwd 18080 \
+	  --on "Serving on port 8080" --run "python3 tests/bmnet_check.py http://127.0.0.1:18080 --log $(BMNET)/qemu.log" \
+	  --send q --until "ResetSystem(cold)" --timeout 180
+
+.PHONY: $(BMNET)/nasm.flags.force
+$(BMNET)/nasm.flags: $(BMNET)/nasm.flags.force
+	mkdir -p $(BMNET)
+	@printf '%s\n' '$(BMNET_DEFS)' > $@.tmp
+	@cmp -s $@ $@.tmp 2>/dev/null && rm -f $@.tmp || mv -f $@.tmp $@
+
+$(BMNET)/BOOTX64.EFI: bmnet.asm efi_header.inc hal/net_ops.inc $(wildcard drivers/net_snp/*.inc net/*.inc) $(BMNET)/nasm.flags
+	mkdir -p $(@D)
+	nasm -Werror $(BMNET_DEFS) -f bin $< -o $@
+
+.PRECIOUS: build/%/optical/esp.img build/%/optical/ipxe.flag
+
+build/%.o: $(DRV_DIR)/%.asm $(DRV_DIR)/r610_structs.inc build/.gsp-chip-$(GSP_CHIP) | build
+	nasm -Wall -Werror $(TARGET_DEFINES) -f elf64 $< -o $@
 
 build/libgpu.so: $(OBJECTS)
 	ld -shared -z noexecstack -o $@ $^
@@ -64,15 +171,16 @@ boot: media
 	python3 tests/boot.py img reboot
 	python3 tests/boot.py img corrupt
 
+# The native harness intentionally uses RIP-relative references from .text to .bss.
 build/native: tests/native.asm tests/shared.inc crc32.inc $(OBJECTS)
-	nasm -Wall -Werror -f elf64 $< -o build/native.o
+	nasm -Wall -Werror -w-reloc-rel-dword -f elf64 $< -o build/native.o
 	ld -z noexecstack -o $@ build/native.o $(OBJECTS)
 
 build/test_tiny_c: tests/native_tiny_c.asm os/tiny_c.inc os/tiny_c_state.inc | build
 	nasm -Werror -f elf64 $< -o build/native_tiny_c.o
 	ld -z noexecstack -o $@ build/native_tiny_c.o
 
-build/native_http_sec: tests/native_http_sec.asm net/http_openai.inc net/net_data.inc net/tcp_layout.inc net/web_ui.inc hal/net_layout.inc state.inc os/tiny_c_state.inc build/nasm.flags | build
+build/native_http_sec: tests/native_http_sec.asm net/http_openai.inc net/net_data.inc net/net_state.inc net/tcp_layout.inc net/web_ui.inc hal/net_layout.inc state.inc os/tiny_c_state.inc build/nasm.flags | build
 	nasm -Werror $(NASMFLAGS) -f elf64 $< -o build/native_http_sec.o
 	ld -z noexecstack -o $@ build/native_http_sec.o
 
@@ -85,7 +193,7 @@ test-net: build/test_rtl8168h
 
 verify: build/libgpu.so build/native build/test_tiny_c build/native_http_sec test-net
 	build/native "$(FIRMWARE)"
-	PYTHONDONTWRITEBYTECODE=1 python3 tests/verify.py "$(FIRMWARE)" "$(NVIDIA)"
+	PYTHONDONTWRITEBYTECODE=1 python3 tests/verify.py "$(FIRMWARE)" "$(NVIDIA)" "$(TARGET)"
 	PYTHONDONTWRITEBYTECODE=1 python3 tests/test_tiny_c.py build/test_tiny_c
 	PYTHONDONTWRITEBYTECODE=1 python3 tests/test_http_security.py build/native_http_sec
 
@@ -96,7 +204,7 @@ verify: build/libgpu.so build/native build/test_tiny_c build/native_http_sec tes
 FUZZ_CC      ?= clang
 FUZZ_DIR     := tests/fuzz
 FUZZ_SECONDS ?= 30
-HTTP_FUZZ_DEPS := net/http_openai.inc net/net_data.inc net/tcp_layout.inc net/web_ui.inc state.inc os/tiny_c_state.inc
+HTTP_FUZZ_DEPS := net/http_openai.inc net/net_data.inc net/net_state.inc net/tcp_layout.inc net/web_ui.inc hal/net_layout.inc state.inc os/tiny_c_state.inc
 DHCP_FUZZ_DEPS := net/udp_dhcp.inc
 
 build/http_shim.o: $(FUZZ_DIR)/http_shim.asm $(HTTP_FUZZ_DEPS) | build

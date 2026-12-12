@@ -28,6 +28,21 @@ make          # builds build/zero-app-os.elf (123,352 bytes)
 make iso      # builds build/zero-app-os.iso (11.6 MB bootable GRUB2 ISO)
 ```
 
+### Model-free QEMU smoke test
+
+Run `make smoke` with Python 3 and `qemu-system-x86_64` on `PATH`. The test
+uses TCG to boot the serial console, run two frames of the built-in Snake demo,
+and shut down. It needs no model, KVM, or display.
+
+The persistent evaluator in `scripts/qemu_validator.py` uses KVM when
+`/dev/kvm` is accessible and TCG otherwise. Set `ZERO_APP_QEMU_ACCEL=tcg`
+to reproduce the software-emulated run on any host, or set it to `kvm` to
+require KVM. For example, run the paired input test without model weights:
+
+```bash
+python3 scripts/test_validator_qemu.py --kernel build/zero-app-os.elf
+```
+
 ---
 
 ## Boot in QEMU KVM (10 Seconds)

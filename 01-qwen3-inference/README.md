@@ -12,7 +12,7 @@ A complete inference engine for **Qwen/Qwen3-0.6B** written in **100% pure x86-6
 
 ## Prerequisites
 
-- Linux x86-64 CPU with **AVX2 + FMA + F16C** (Intel Haswell / AMD Excavator or newer; no AVX-512 or VNNI required), or AVX + SSE4.1 only with `make inference AVX1=1` (Sandy / Ivy Bridge; see [AVX1 build](#avx1-build-for-sandy-bridge--ivy-bridge-avx11)).
+- Linux x86-64 CPU with **AVX2 + FMA + F16C** (Intel Haswell / AMD Excavator or newer; no AVX-512 or VNNI required), or AVX + SSE4.1 only with `make inference AVX1=1` (Sandy / Ivy Bridge; see [AVX1 build](#avx1-build-for-sandy-bridge--ivy-bridge-avx11)), or any x86-64 CPU with `make inference SSE2=1` (see [SSE2 build](#sse2-build-for-any-x86-64-cpu-sse21)).
 - Build tools:
   ```bash
   sudo apt install nasm binutils
@@ -48,6 +48,22 @@ The output context defaults to the smaller of 4,096 and the GGUF context length.
 The importer refuses merge tables that are full or require more than 128 probes to insert a merge. Invalid input and I/O errors exit with status 2 and leave an existing output file in place.
 
 For an offline check with a synthetic GGUF, run `python3 scripts/test_export_gguf_qwen3.py`. Add `--engine build/asm-llm` to exercise the loader and tokenizer. `make export-check` runs both the GGUF and safetensors checks with the engine.
+
+## Run Bonsai Q1_0 at short context
+
+The [Bonsai 1.7B](https://huggingface.co/prism-ml/Bonsai-1.7B-gguf) and [Bonsai 8B](https://huggingface.co/prism-ml/Bonsai-8B-gguf) Q1_0 files use YaRN for long context. For a short context run, explicitly disable YaRN. The importer then limits the file context to the original training length and preserves the native 1-bit blocks, including the 8B model's separate output matrix.
+
+```bash
+python3 scripts/export_gguf_qwen3.py \
+  --gguf models/Bonsai-1.7B-Q1_0.gguf --out models/bonsai-1.7b-q1.asmbin \
+  --unscaled-rope --max-seq-len 128
+make inference
+./build/asm-llm -m models/bonsai-1.7b-q1.asmbin --raw --pretok -c 64 -p 'The capital of France is' -n 3 -t 1
+```
+
+Q1_0 needs the default Phase 1 Linux build with AVX2, FMA, F16C and `FAST_Q8=1`. The engine uses its own prompt handling. To compare with llama.cpp, use the same prompt and context and pass `--rope-scaling none --rope-freq-scale 1`.
+
+The Q1_0 dot product follows the AVX2 Q8_0 accumulation order: it sums each 32-value dot product in integers before scaling and adding it. `python3 scripts/test_q1.py --base-bin /path/to/main/build/asm-llm` checks packed logits and greedy tokens against an equivalent Q8_0 model on a separate build of `main`.
 
 ## Step-by-Step Guide
 
@@ -194,17 +210,20 @@ Reported in #66 on a Xeon Gold 5418Y (single-DIMM, memory-bandwidth bound): huge
 
 ---
 
-## `.asmbin` Binary Format (v2 FP16 Scales, v1 FP32 Scales, and v4 Q4)
+## `.asmbin` Binary Format (v1/v2 Q8, v4 Q4 or Q1)
 
-Designed for zero-copy `mmap()` with **64-byte alignment** for every section, matrix, and row:
+Designed for zero-copy `mmap()` with **64-byte alignment** for sections and tensor starts. Rows are packed without padding:
 
-- **Header (128 bytes):** magic `"ASML"`, version `2` (FP16 scales, `HDR_FLAG_FP16_SCALES = 4`), `1` (legacy FP32 scales), or `4` (v2 plus Q4_0 / Q4_K tensors: `HDR_FLAG_Q4_LAYERS = 8`, `HDR_FLAG_Q4_EMBED = 16`, `HDR_FLAG_Q4K = 32`, `HDR_OFF_LM_HEAD` at offset 112 (untied Q8_0 lm_head, 0 = tied), and a per-projection Q4 mask at offset 120; bytes 124..127 reserved). Version `3` is reserved for Qwen3.5 hybrid and is rejected. Model dimensions (`dim=1024`, `hidden_dim=3072`, `n_layers=28`, `n_heads=16`, `n_kv_heads=8`, `head_dim=128`, `vocab_size=151936`, `rms_norm_eps=1e-6`, `rope_theta=1e6`, EOS tokens `151645`/`151643`), hash table mask, flags, and 64-byte aligned section offsets.
+- **Header (128 bytes):** magic `"ASML"`, version `2` (FP16 scales, `HDR_FLAG_FP16_SCALES = 4`), `1` (legacy FP32 scales), or `4` (v2 plus the Q4 or Q1 layouts below). `HDR_OFF_LM_HEAD` at offset 112 points to the untied head: Q1_0 for Q1 models, Q8_0 otherwise; zero means tied. Offset 120 holds the per-projection Q4 mask. Version `3` is reserved for Qwen3.5 hybrid and is rejected by this engine. The header also contains dimensions, RMS epsilon, RoPE base, EOS token IDs, the hash table mask, flags, and 64-byte aligned section offsets.
 - **Tokenizer section (~9.5 MiB):** `byte_to_tok[256]`, `tok_offsets[vocab_size+1]`, raw UTF-8 `tok_bytes` pool (`976,309` B), and a pre-built `524,288`-slot open-addressing merge table (`151,387` merges, load factor `0.289`, avg probe `1.20`).
 - **Tied Embeddings / LM Head (`[151936, 1024]` Q8_0):** verified bit-identical in BF16 (`max_diff = 0.0`), stored once (`157.65 MiB` in v2 / `166.92 MiB` in v1).
 - **28 Transformer Layers (`stride = 16,720,896 B` v2 / `17,703,936 B` v1):** 4 FP32 norm vectors (`input_layernorm`, `q_norm`, `k_norm`, `post_attention_layernorm`) followed by 7 per-row split Q8_0 matrices (`q_proj`, `k_proj`, `v_proj`, `o_proj`, `gate_proj`, `up_proj`, `down_proj`). Contiguous layout allows fused QKV (`[4096, 1024]`) and gate+up (`[6144, 1024]`) matmuls in a single thread-pool barrier.
 - **Per-row split Q8_0:** each row of `K` weights stores `[K int8 in -127..127][K/32 scales]`. For `K in {1024, 2048, 3072}`, row strides are `{1088, 2176, 3264}` B in v2 (`--scale-dtype fp16`) and `{1152, 2304, 3456}` B in v1 (`--scale-dtype fp32`), all exact multiples of 64 bytes.
 - **Total size:** `643,469,504` bytes (`613.66 MiB`) in v2 (`680,718,528` B / `649.18 MiB` in v1) vs `1.40 GiB` BF16 safetensors. A full Q4_0 or Q4_K 0.6B file is `423,268,544` bytes (`404 MiB` as printed on the OS banner).
 - **v4 Q4 row layout:** each Q4 projection row is `K/2 + K/16` bytes (packed nibbles plus fp16 scales). Q4_K uses the same stride with 256-weight super-blocks (`d`, `dmin`, 6-bit scales). The tied embedding / LM head stays Q8_0 unless `--embed-quant q4_0` (refused on an untied model; an untied lm_head is always Q8_0). This kernel still runs v1/v2 Q8_0 unchanged, and rejects v3 (reserved for Qwen3.5) and pre-v4 Q4 files that used version 3 with the mask at offset 112.
+- **v4 Q1 row layout:** Set `HDR_FLAG_Q1 = 64` and the FP16 scale flag. The three Q4 flag bits and `HDR_Q4_MASK` must be zero. Every matrix (embedding, seven projections, and untied LM head if present) uses native GGML Q1_0 blocks: a little-endian FP16 scale `d` followed by 16 sign bytes. Bit `j`, LSB first, selects `+d` when set and `-d` when clear. The row is `(K / 128) * 18` bytes and `K` must be a multiple of 128. Layer starts and `layer_stride` must be 64-byte aligned. Tensor order, FP32 norms, and tokenizer layout are unchanged.
+
+Q1_0 uses unscaled RoPE and prefills one token at a time.
 
 ---
 
@@ -215,6 +234,11 @@ Designed for zero-copy `mmap()` with **64-byte alignment** for every section, ma
 ```bash
 python3 scripts/test_math.py build/test_math
 ```
+
+`python3 scripts/test_q1.py --bin build/asm-llm` builds small tied and untied
+fixtures and compares every prompt position and the greedy decode with the
+same weights in Q8_0. It also reports both model file sizes and checks
+malformed Q1 headers. Use `--threads all` to exercise all 64 thread counts.
 
 | Kernel | Metric | Measured Error | Target |
 |---|---|---:|---:|
@@ -284,10 +308,26 @@ python3 scripts/test_math.py build/test_math   # after make test-math AVX1=1
 - `test_math.py` covers the matmul with K = 160 (one 128-byte 4-block body and one 32-byte tail) over rows 0–5 and 5–8 (the `FAST_Q8=0` 4-row body and 1-row tail), for v1 and v2 scales, in all four build modes.
 - Results do not depend on the thread count within a build. Across builds, AVX2 uses FMA (one rounding), while AVX1 rounds the product and the sum separately. With `FAST_Q8=1`, rounding can also affect the next layer's int8 activation quantization and change greedy token choices.
 - `make train AVX1=1` stops with an error: Phase 3 keeps its AVX2 + FMA kernels.
-- With `FAST_Q8=1`, AVX1 supports v4 Q4_0 projections and tied Q4_0 embeddings / LM head. Q4_K still requires AVX2; `FAST_Q8=0` and the SSE2 OS still only load v1/v2 Q8_0.
+- With `FAST_Q8=1`, AVX1 supports v4 Q4_0 projections and tied Q4_0 embeddings / LM head. Q4_K still requires AVX2; `FAST_Q8=0` still only loads v1/v2 Q8_0. The SSE2 build supports Q4_0 too (below).
 - Both Q4_0 kernels sum each 32-value dot product exactly in int32. They multiply the weight and activation scales in fp32, then accumulate the scaled dot with FMA on AVX2 or a separate multiply and add on AVX1. Compare Q4_0 results across builds with a tolerance for rounding. Bitwise logit parity is not guaranteed.
 - `make test-q4 AVX1=1` checks Q4_0 matmul and dequantization. On Linux with QEMU user mode, build with `make AVX1=1 build/test_q4` and run `python3 scripts/test_q4.py --avx1 --runner 'qemu-x86_64 -cpu SandyBridge'`.
 - Verified under `qemu-x86_64 -cpu SandyBridge` (full Linux ELF forward pass) and `qemu-system-x86_64 -accel tcg -cpu SandyBridge -smp 2` (OS boots, all APs online, chat answers); the stock build stops there with `error: CPU lacks AVX2, FMA or F16C support` (exit 4) / `[FATAL] CPU lacks AVX2+FMA+XSAVE`. `python3 scripts/test_cpu_check.py` runs the Linux ELF's startup check of either build under `qemu-x86_64` CPU models.
+
+## SSE2 build for any x86-64 CPU (`SSE2=1`)
+
+Phase 1 can also be built from x86-64 baseline instructions only (no AVX / AVX2 / FMA / F16C / SSSE3 / SSE4), like the bare-metal OS: for Core 2, Athlon 64 / Phenom, Nehalem / Westmere, Atom / Celeron / Pentium Silver class CPUs, and VMs whose CPU model hides AVX.
+
+```bash
+make inference SSE2=1                # implies FAST_Q8=1, links shared/matmul_sse2.asm
+make isa-check SSE2=1                # Phase 1 + Phase 2 binaries against the SSE2 profile
+python3 scripts/test_cpu_check.py    # (qemu-user) the SSE2 build runs on every CPU model
+make test-q4 SSE2=1                  # Q4_0 matmul and dequantization vs NumPy
+```
+
+- Reuses the SSE2 kernels of the bare-metal build (`shared/matmul_sse2.asm`, the `%if SSE2` paths of `math.asm` / `transformer.asm`); the scalar VEX code of `main.asm` / `syscalls.asm` is lowered by `shared/sse2_compat.inc`. There is no startup CPU check: SSE2 is part of x86-64.
+- Loads Q8_0 (`.asmbin` v1 / v2) and v4 Q4_0 (projections, and the tied embedding / LM head). Q4_K needs AVX2 and is rejected at load time with `error: Q4_K requires the AVX2 build; SSE2 supports Q4_0`. `make test-math SSE2=1` (its harness drives the AVX2 kernels), `test-q8r` and `train` stop with an error.
+- The SSE2 Q4_0 kernel (`matmul_q4_0_range` in `shared/matmul_sse2.asm`) uses the AVX1 kernel's arithmetic: an exact int32 sum per block, then the same multiplies, adds and reduction order. Its matmul and dequantization output is bit-identical to the AVX1 build's.
+- Results do not depend on the thread count or the CPU. Like the AVX1 build they are not bit-exact against the AVX2 build (see above).
 
 ## Live Generation Samples (`build/asm-llm`, `-t 32`)
 

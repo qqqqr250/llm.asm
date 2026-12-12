@@ -60,6 +60,10 @@ There is no dynamic section in this file.
 
 ## Running & Deploying
 
+The native loader built by `scripts/mkuefi.sh` can also boot Qwen3
+`.asmbin` v4 Q4_0 or Q4_K models with a kernel built for that quantization.
+Qwen3.5 v3 and Phase 1 packed Q1_0 models are not supported by this loader.
+
 ### Option A: Instant QEMU KVM Boot (~85 ms)
 
 Boot directly in the terminal over COM1 serial (`-nographic`):
@@ -275,7 +279,7 @@ When built with `CHAT_SESSIONS > 1`, the console supports up to that many switch
 
 **Paged KV-cache.** The KV-cache is split into blocks of 32 token positions (about 7 MiB each for Qwen3-0.6B). Each session maps logical blocks to physical blocks through its own block table, and all sessions draw from one shared pool. Blocks are mapped on demand as a conversation grows, returned to the pool by `/clear`, `/bench`, a context-full reset, or a `ctx_shift` that drops old turns, and zeroed before another session reuses them. `ctx=N` therefore sets the maximum length of a conversation, not memory reserved up front. If the pool runs out, generation stops with `[kv] out of KV-cache memory` and the session keeps its history; `/clear` a session to free its blocks. `/sessions` shows each session's position and mapped blocks, plus the pool size and free count.
 
-Both PS/2 keyboard (VGA) and COM1 serial (`115200 8N1`) are polled simultaneously. Type any message and press Enter, or use a built-in command:
+Both PS/2 keyboard (VGA) and COM1 serial (`115200 8N1`) are polled simultaneously. Type any message and press Enter, or use a built-in command. Up/Down recall the last 8 lines (PS/2 or USB keyboard arrows, and the ANSI arrow keys of a serial terminal); Down past the newest line brings back the one being typed:
 
 `/sessions` and `/use N` are included only in builds with `CHAT_SESSIONS`
 greater than one. In single-session builds `/new` is an alias for `/clear`.
@@ -287,9 +291,15 @@ greater than one. In single-session builds `/new` is an alias for `/clear`.
 | `/think` | Enable Qwen3 `<think>...</think>` reasoning mode |
 | `/nothink` | Disable reasoning mode (direct answers, default) |
 | `/tokens <text>` | Count the proposed prompt with the loaded tokenizer and current raw/think settings. Includes chat-template tokens in chat mode, before context-length clipping. Preserves history and pending `/more` continuation. |
+| `/net`, `/net ip=a.b.c.d gw=a.b.c.d`, `/net ip=dhcp`, `/net start`, `/net stop` | `NET=1` builds only: a bare `/net` shows the usage and the network state (started or stopped, address, gateway, and once up the card and its link); options change this machine's address (fixed, or `ip=dhcp`) or the gateway (ignored with DHCP); nothing is saved across a reboot, the boot options of the same names are only the defaults. `/net start` brings the card and the stack up and says what is wrong if it cannot; `/net stop` stops using it. Changing an address stops the network until `/net start` applies it (the card is not reset). `start` and `stop` can share a line with options |
 | `/status` | Print one versioned JSON readiness record with the active core count and live chat context usage |
-| `/bench` | Reset KV-cache and run built-in latency/throughput benchmark prompt |
+| `/bench` | Reset KV-cache and run built-in latency/throughput benchmark prompt (ignores `/system`) |
 | `/tlog`, `/tlog dump`, `/tlog wrap`, `/tlog nowrap`, `/tlog clear` | `TLOG=1` builds only. A bare `/tlog` shows the usage and the state; any other unrecognised `/tlog ...` line shows the usage. Token log of the current session: how many tokens it holds (of its capacity), how many were recorded and how many were not, and whether it overwrites when full; or print the kept token ids, oldest first, as one comma separated line; or switch overwriting on or off (all sessions); or `/tlog clear`, which shows what the log holds and asks for `/tlog clear yes`, which empties the current session's log (its counts and full-ring notices start again; other sessions are not touched). See `tlog=` |
+| `/temp [F]`, `/greedy` | Sampling temperature (`0` = greedy, the default; below `0.01` is greedy, above `2` is `2`). `/greedy` is `/temp 0`. No argument prints the sampling settings. |
+| `/top_p [F]`, `/top_k [N]` | Nucleus and top-k sampling (`top_p` is kept in `0.01..1`; `top_k=0`, the default, disables top-k). Top-k finds its cut-off with 24 bisection passes over the whole vocabulary for every sampled token, so decode is slower with it on |
+| `/seed [N]`, `/max [N]` | RNG seed (default 42) and max new tokens per reply. Every reply reseeds the RNG from `/seed`, so the same seed and prompt give the same reply, and two replies in a row do not continue one random sequence. |
+| `/system [text\|clear]` | System prompt, added when a conversation starts (empty history, e.g. after `/clear`). A context-full reset puts it back; a `ctx_shift` that drops old turns drops the system turn with the first one. Qwen3 builds only. |
+| `/stats`, `/ctx` | Context usage, sampling settings, system prompt, and the last reply's prefill/decode speed (`/ctx`: context usage only) |
 | `/clock` | Print TSC MHz vs effective frequency from APERF/MPERF (`0` / `n/a` when APERF does not increment, e.g. QEMU TCG) |
 | `/fetch http[s]://host[:port]/path` | `GET` from the console over the polled Intel `e1000` NIC (PCI, ARP, IPv4, ICMP, DHCP, DNS, TCP, HTTP/1.0, and TLS 1.3 for `https://`). The response body is printed to VGA/COM1. HTTPS prints the leaf certificate's SHA-256 fingerprint and verifies the server `Finished`, but does **not** validate the certificate chain or signatures, so compare the fingerprint out of band before trusting a response. Requires QEMU `-nic user,model=e1000` or a real `e1000`/`e1000e` NIC; DHCP falls back to `10.0.2.15/24`, gw `10.0.2.2`, DNS `10.0.2.3`. |
 | `/turbo on`, `/turbo off` | Apply or park the performance policy (EIST/HWP or `PERF_CTL`). Turbo is on at boot. Bare `/turbo` prints the current clock. |
@@ -332,11 +342,12 @@ Pass via QEMU `-append "..."`, `make os-run CMDLINE='...'`, or `make os-iso CMDL
 | `threads=N` | `0` | Limit active SMP cores (`0` = all online cores) |
 | `think=0\|1` | `0` | Enable or disable Qwen3 reasoning mode |
 | `raw=0\|1` | `0` | Skip Qwen3 chat template |
-| `ctx_shift=0..90` | `0` | `0`: when the context is full the whole chat is reset (unchanged). `P > 0`: drop only the oldest whole turns and keep the newest ones that fit in P% of the context (the first 4 tokens always stay). The KV-cache is moved in place, not recomputed, so it is instant; the kept turns are approximate. `raw=1` and the qwen35 kernel (its DeltaNet state cannot be rolled back) still reset |
+| `ctx_shift=0..90` | `0` | `0`: when the context is full the whole chat is reset (unchanged). `P > 0`: drop only the oldest whole turns and keep the newest ones that fit in P% of the context (the first 4 tokens always stay). The `/system` turn is part of the oldest turn, so it is dropped too. The KV-cache is moved in place, not recomputed, so it is instant; the kept turns are approximate. `raw=1` and the qwen35 kernel (its DeltaNet state cannot be rolled back) still reset |
 | `single_turn=0\|1` | `0` | Disable multi-turn KV-cache retention (`0` = multi-turn chat by default) |
-| `temp=F` | `0.0` | Sampling temperature (`0.0` = greedy) |
-| `topp=F` | `0.95` | Top-p threshold |
+| `temp=F` | `0.0` | Sampling temperature (`0.0` = greedy; below `0.01` is greedy, above `2` is `2`) |
+| `topp=F` | `0.95` | Top-p threshold (kept in `0.01..1`) |
 | `seed=N` | `42` | PRNG seed |
+| `ip=a.b.c.d\|dhcp` `gw=a.b.c.d` | none | `NET=1` builds only. The defaults for `/net`: this machine's address (mask 255.255.255.0) or `dhcp`, and the gateway. Nothing starts at boot; `/net start` does |
 | `print_tokens=0\|1` | `0` | Print `PROMPT_TOKENS:` and `GEN_TOKENS:` markers |
 | `shutdown=0\|1` | `0` | Power off via ACPI after batch prompt completes |
 | `selftest=0\|1` | `0` | UEFI boots: also run the RAM read/write and heap allocation tests above 4 GiB (skips the loaded model) |
@@ -352,6 +363,14 @@ Pass via QEMU `-append "..."`, `make os-run CMDLINE='...'`, or `make os-iso CMDL
 
 `make os TLOG=1` (output `build/asm-llm-os-tlog.elf`, its own object directory) keeps a log of every token the kernel prefills and generates, one ring per chat session, with `/tlog` to look at it. It is off by default; without it the kernel has none of its code or hooks. The log is in RAM: it survives `/clear` and context resets, not a reboot. It holds the prompt tokens as prefilled and the reply tokens as printed: the end-of-reply token and the `<|im_end|>` and newline that close a turn in the KV-cache are not recorded. A `/bench` run's prompt and reply go into the current session's log too. Size: `TLOG=1` adds 2,600 bytes to the kernel (65,824 against 63,224 at the time of writing; about 2.4 KB of it is `.text` and `.rodata`); the rings themselves come from the heap at boot (`tlog=KiB`).
 
+## Network (`NET=1`)
+
+`make os NET=1` (output `build/asm-llm-os-net.elf`, its own object directory) adds polled network drivers from `shared/net/` and the `/net` command. It is off by default; without it the kernel has none of its code or hooks, and the default kernel is unchanged (68,920 bytes). With `NET=1` the kernel file is 77,768 bytes (the stack, DHCP, one driver, and the card DMA rings and buffers in `.bss`). Nothing starts at boot, so boot is not slower: `/net start` brings the card and the stack up.
+
+Supported PCI cards: virtio-net (legacy and modern, QEMU). The first card found is used; other cards and chip revisions are refused with a message. The address is fixed or from DHCP. Fixed: boot with `ip=192.168.1.200 gw=192.168.1.1`, or type `/net ip=192.168.1.200 gw=192.168.1.1` and then `/net start`. DHCP: boot with `ip=dhcp` or type `/net ip=dhcp`; address, mask and gateway then come from the server. The lease is renewed when something next uses the network, not in the background, and 02 does not answer ARP or ping while it is busy with something else.
+
+**Trusted LAN only:** nothing is authenticated or encrypted, and with DHCP whoever answers first chooses the gateway.
+
 ## Architecture Overview
 
 Phase 2 compiles the exact same `shared/math.asm`, `shared/matmul.asm`, `shared/tokenizer.asm`, and `shared/transformer.asm` with `-DBARE_METAL -DFAST_Q8=$(FAST_Q8)` and pairs them with 4,167 lines of bare-metal OS code:
@@ -361,8 +380,8 @@ Phase 2 compiles the exact same `shared/math.asm`, `shared/matmul.asm`, `shared/
 - **Bare-Metal SMP (`smp.asm`):** parses ACPI RSDP -> RSDT/XSDT -> MADT (`"APIC"`) with a Local APIC broadcast fallback, installs a position-independent 16->32->64-bit trampoline at `0x8000`, wakes all AP cores via Local APIC `INIT-SIPI-SIPI`, enables AVX2/FMA/MXCSR identically on every core, and dispatches both `matmul_q8_0` and `gqa_attn_range` (`FAST_Q8=1`) with a lock-free cache-line-isolated spin-barrier.
 - **Hardware Drivers (`drivers.asm`):**
   - **COM1 Serial (`0x3F8`, 115200 8N1):** raw UTF-8 TX and RX.
-  - **UEFI framebuffer console (`fbcon.asm`):** on UEFI boots, the 80x25 cells are kept in a shadow buffer and painted onto the GOP framebuffer passed by GRUB (Multiboot 1 video flag, 24/32 bpp). Only changed cells are repainted.
-  - **80x25 Color VGA (`0xB8000`):** colored boot banner, hardware scrolling, batched CRTC cursor updates, and UTF-8 decoding with Cyrillic-to-ASCII fallback on VGA while streaming raw UTF-8 to COM1.
+  - **UEFI framebuffer console (`fbcon.asm`):** on UEFI boots, the 80x25 cells are kept in a shadow buffer and painted onto the GOP framebuffer passed by GRUB (Multiboot 1 video flag, 24/32 bpp). Only changed cells are repainted. The framebuffer font supports Latin-1 (U+00A0–U+00FF), the euro sign (U+20AC), OE ligatures (U+0152/U+0153), and capital Y with diaeresis (U+0178).
+  - **80x25 Color VGA (`0xB8000`):** colored boot banner, hardware scrolling, batched CRTC cursor updates, and UTF-8 decoding with Latin-1-to-CP437 mapping and Cyrillic-to-ASCII transliteration while streaming raw UTF-8 to COM1.
   - **PS/2 Keyboard (`0x60`/`0x64`):** scancode set 1 to ASCII (Shift, Backspace, Enter).
   - **PIT Channel 2 + RDTSC:** 20 ms hardware PIT calibration for accurate nanosecond boot/prefill/decode profiling.
   - **ACPI Poweroff:** QEMU/Bochs ACPI S5 ports (`0x604`, `0xB004`, `0x4004`) plus `isa-debug-exit` fallback.
@@ -468,3 +487,37 @@ The guest prefixes the JSON line with `LLM_STATUS `. Version 1 reports
 `context_used` from the live chat position, and `context_capacity` from the
 active model context. The probe strips the prefix. To run the integration
 test with synthetic weights, use `python3 scripts/test_os_status.py`.
+
+### Unicode console verification
+
+The VGA console maps supported Latin-1 characters to CP437.
+The UEFI GOP framebuffer supports the full Latin-1 range
+U+00A0–U+00FF and four additional Unicode glyphs:
+U+20AC, U+0152, U+0153 and U+0178.
+
+Unsupported characters fall back to `?`.
+Existing Cyrillic transliteration and common Unicode punctuation
+mappings are preserved. COM1 serial output remains raw UTF-8.
+
+From the repository root, with QEMU/KVM, OVMF and Pillow installed:
+
+```bash
+MODEL=models/qwen3-0.6b-q8_0.asmbin
+
+make os FAST_Q8=1
+make os-iso FAST_Q8=1 MODEL="$MODEL"
+
+python3 scripts/verify_console_unicode.py \
+    --model "$MODEL" \
+    --mode both
+```
+
+The test checks VGA text memory directly and compares UEFI
+framebuffer screenshots against the documented font bitmaps,
+including scaled pixel blocks. It also checks raw UTF-8 serial echo.
+
+Use `--mode vga` or `--mode uefi` to test either console separately.
+The UEFI test uses the model embedded in the ISO.
+Use `--ovmf` to specify a different firmware path if needed.
+
+Expected result: `44/44 cases passed`.
