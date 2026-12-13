@@ -32,6 +32,23 @@ jobs:
       - name: Check the baseline kernels against NumPy
         run: make -C shared/arm64 test
 
+  arm64-inference:
+    name: Phase 1 ARMv8-A token parity (Cortex-A72, QEMU)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install build tools and QEMU
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends nasm binutils-aarch64-linux-gnu qemu-user python3-numpy
+      - name: Build the x86-64 reference and generate synthetic fixtures
+        run: |
+          make inference
+          python3 scripts/test_export.py --work build/export-test --engine build/asm-llm
+      - name: Compare token IDs and check input bounds
+        run: make -C 01-qwen3-inference/arm64 test
+
   engine:
     name: 00-engine (Linux x86-64)
     runs-on: ubuntu-latest
@@ -79,6 +96,11 @@ jobs:
       - name: Build and binary-audit GB202 BM-B M1 UEFI images (S2-S8)
         working-directory: 00-engine/baremetal
         run: make bmb-audit-all
+      - name: Build M3 dense SM120 blob and run GB202 engine HAL QEMU/OVMF test (ehsim)
+        working-directory: 00-engine/baremetal
+        run: |
+          make m3blob
+          make ehsim-test
 
   bmb-sim:
     name: GB202 BM-B M1 QEMU/OVMF sim suite
@@ -177,6 +199,25 @@ jobs:
         env:
           PTXAS_SM37: ${{ runner.temp }}/cuda114/ptxas
         run: python3 -B -m unittest -v test_kepler_emu
+
+  # Build the RX 6600 (gfx1032) amdkfd engine and its test programs, and check
+  # every hand-encoded RDNA2 kernel byte for byte against llvm-mc. No GPU needed:
+  # nothing here opens /dev/kfd.
+  engine-gfx1032:
+    name: 00-engine gfx1032 (RX 6600) build and llvm-mc ISA check
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends nasm binutils llvm python3
+          llvm-mc --version
+      - name: Build the gfx1032 engine and test programs
+        run: make -C 00-engine/kernels/gfx1032
+      - name: Check the RDNA2 kernel encodings against llvm-mc
+        run: make -C 00-engine/kernels/gfx1032 verify-isa
 
   # Fuzz the untrusted on-wire parsers (HTTP headers, chat JSON, DHCP options, and the 02 network
   # stack's frames and DHCP messages) with a
