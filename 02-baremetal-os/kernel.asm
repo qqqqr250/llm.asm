@@ -754,6 +754,12 @@ kernel_main:
 
     ; /net - print NIC link, MAC and IPv4 configuration
 .chk_net:
+%if NET
+    ; NET=1: /net is netcmd's (the shared stack, dispatched in .chk_ext). The
+    ; e1000 diagnostics below belong to /fetch's private stack and would shadow
+    ; the generic command, so only non-NET builds keep them.
+    jmp     .chk_cryptotest
+%else
     mov     rdi, r12
     lea     rsi, [rel cmd_net]
     call    str_eq
@@ -763,6 +769,7 @@ kernel_main:
     call    vga_set_color
     call    net_print_info
     jmp     .repl_loop
+%endif
 
     ; /cryptotest - run SHA-256/HMAC/HKDF known-answer tests
 .chk_cryptotest:
