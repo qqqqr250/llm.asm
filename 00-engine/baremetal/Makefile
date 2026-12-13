@@ -20,7 +20,7 @@ ISO_OUT ?= build/llm-asm-$(TARGET).iso
 NVIDIA ?= build/open-gpu-kernel-modules-610.43.02
 NVPROBE := build/nvprobe
 
-.PHONY: all qwen35-efi iso media boot verify test-net clean fuzz fuzz-replay nvprobe nvprobe-audit bmnet bmnet-test
+.PHONY: all qwen35-efi iso media boot verify test-net clean fuzz fuzz-replay nvprobe nvprobe-audit bmnet bmnet-test netprobe netprobe-test bmload test-bmload bmload-test bmb-media bmb-blobs-test bmb bmb-audit bmb-audit-all bmb-sim-m1 bmb-sim-m2
 
 all: build/BOOTX64.EFI build/libgpu.so
 
@@ -132,6 +132,27 @@ build/%/boot.img: build/%/optical/esp.img
 	dd if=$< of=$@ bs=1M seek=1 conv=notrunc status=none
 
 
+# M0a standalone UEFI SNP/PCI network diagnostic (tests/netprobe.asm); IPXE_EFI is strictly opt-in.
+NETPROBE_DEFS ?=
+NETPROBE_TAG ?=
+NETPROBE := build/netprobe$(NETPROBE_TAG)
+
+netprobe: $(NETPROBE)/boot.iso $(NETPROBE)/boot.img
+
+netprobe-test: $(NETPROBE)/boot.iso
+	python3 tests/net_qemu.py $< $(NETPROBE)/qemu.log --nic e1000 --rom --until "Hold: any key" --timeout 180
+	grep -q 'VERDICT fw_snp=[1-9].*fw_rxtx=8086:100E' $(NETPROBE)/qemu.log
+
+.PHONY: $(NETPROBE)/nasm.flags.force
+$(NETPROBE)/nasm.flags: $(NETPROBE)/nasm.flags.force
+	mkdir -p $(NETPROBE)
+	@printf '%s\n' '$(NETPROBE_DEFS)' > $@.tmp
+	@cmp -s $@ $@.tmp 2>/dev/null && rm -f $@.tmp || mv -f $@.tmp $@
+
+$(NETPROBE)/BOOTX64.EFI: tests/netprobe.asm efi_header.inc $(NETPROBE)/nasm.flags
+	mkdir -p $(@D)
+	nasm -Werror $(NETPROBE_DEFS) -f bin $< -o $@
+
 # M4a LAN API, network slice (bmnet.asm): net/ on a UEFI SNP, mock engine.
 BMNET_DEFS ?=
 BMNET_TAG ?=
@@ -155,6 +176,150 @@ $(BMNET)/BOOTX64.EFI: bmnet.asm efi_header.inc hal/net_ops.inc $(wildcard driver
 	nasm -Werror $(BMNET_DEFS) -f bin $< -o $@
 
 .PRECIOUS: build/%/optical/esp.img build/%/optical/ipxe.flag
+
+# M4b model loader (bmload.asm): GGUF over HTTP into RAM, sha256, upstream parser.
+BMLOAD_SERVER ?= 10.0.2.2:8471
+BMLOAD_FILES ?= $(HOME)/models/Qwen3-0.6B-Q8_0.gguf $(HOME)/models/Qwen3.5-35B-A3B-Q4_K_M.gguf
+BMLOAD_DEFS ?=
+BMLOAD_TAG ?=
+BMLOAD := build/bmload$(BMLOAD_TAG)
+GEN := build/bmload-gen
+SPLIT := awk -f load/split_sections.awk
+
+bmload: $(BMLOAD)/boot.iso $(BMLOAD)/boot.img
+
+$(GEN)/q35_text.inc: ../kernels/sm86/qwen35-moe/gguf_qwen35.asm load/split_sections.awk
+	mkdir -p $(@D)
+	$(SPLIT) -v text=$@ -v bss=$(GEN)/q35_bss.inc $<
+
+$(GEN)/dense_text.inc: ../kernels/sm86/dense/gguf_loader.asm load/split_sections.awk
+	mkdir -p $(@D)
+	$(SPLIT) -v text=$@ -v bss=$(GEN)/dense_bss.inc $<
+	sed -i.bak 's/^    dq %5, 0$$/    dq PREFERRED_BASE+%5-image, 0 ; [bmload] rebased/' $@ && rm -f $@.bak
+	grep -q 'bmload\] rebased' $@
+
+.PHONY: $(BMLOAD)/manifest.force $(BMLOAD)/nasm.flags.force
+$(BMLOAD)/manifest.key: $(BMLOAD)/manifest.force
+	mkdir -p $(@D)
+	@echo '$(BMLOAD_SERVER) $(BMLOAD_FILES)' | cmp -s - $@ || echo '$(BMLOAD_SERVER) $(BMLOAD_FILES)' > $@
+
+$(BMLOAD)/nasm.flags: $(BMLOAD)/nasm.flags.force
+	mkdir -p $(BMLOAD)
+	@printf '%s\n' '$(BMLOAD_DEFS)' > $@.tmp
+	@cmp -s $@ $@.tmp 2>/dev/null && rm -f $@.tmp || mv -f $@.tmp $@
+
+$(BMLOAD)/manifest.inc: $(BMLOAD)/manifest.key $(BMLOAD_FILES) tests/bmload_manifest.py
+	python3 tests/bmload_manifest.py $@ $(BMLOAD_SERVER) $(BMLOAD_FILES)
+
+$(BMLOAD)/BOOTX64.EFI: bmload.asm efi_header.inc hal/net_ops.inc $(wildcard drivers/net_snp/*.inc net/*.inc load/*.inc) $(GEN)/q35_text.inc $(GEN)/dense_text.inc $(BMLOAD)/manifest.inc $(BMLOAD)/nasm.flags
+	nasm -Werror -I$(BMLOAD)/ -I$(GEN)/ -I../kernels/sm86/dense/ -I../../shared/ $(BMLOAD_DEFS) -f bin $< -o $@
+
+build/libbmload_test.so: tests/native_bmload_test.asm load/sha256.inc load/sha256_data.inc load/http_get.inc load/gguf_check.inc load/load_bss.inc load/bm_model.inc $(GEN)/q35_text.inc $(GEN)/dense_text.inc | build
+	nasm -Werror -f elf64 -I. -I$(GEN)/ -I../kernels/sm86/dense/ -I../../shared/ $< -o build/native_bmload_test.o
+	ld -shared -Bsymbolic -z noexecstack -o $@ build/native_bmload_test.o
+
+test-bmload: build/libbmload_test.so tests/test_bmload.py
+	python3 tests/test_bmload.py build/libbmload_test.so
+
+bmload-test: tests/bmload_qemu_test.py
+	python3 tests/bmload_qemu_test.py
+
+# BM-B firmware inputs (GB202 GSP boot + M1 RM objects, see drivers/nvidia_gb20x).
+# Firmware blobs come from local user downloads and are written under build/ only.
+BMB_FW ?= 610
+BMB_OGKM ?= $(NVIDIA)
+BMB_GSP ?= $(GSP_FIRMWARE)
+BMB_RUN ?=
+BMB_MEDIA := build/bmb-media-$(BMB_FW)
+
+bmb-media: $(BMB_MEDIA)/stamp
+
+$(BMB_MEDIA)/stamp: tests/bmb_blobs.py
+	rm -rf $(BMB_MEDIA)
+	python3 $< media $(BMB_FW) "$(BMB_OGKM)" "$(BMB_GSP)" $(BMB_MEDIA) $(BMB_RUN)
+	touch $@
+
+BMB_PINS_DIR ?= build/bmb-fw-$(BMB_FW)
+
+build/bmb-fw-$(BMB_FW)/bmb-pins.inc: tests/bmb_blobs.py
+	mkdir -p $(@D)
+	python3 $< pins $(BMB_FW) $@
+
+build/bmb-media-sim/stamp: tests/bmb_blobs.py
+	rm -rf build/bmb-media-sim
+	python3 $< synth build/bmb-media-sim build/bmb-fw-sim/bmb-pins.inc
+	touch $@
+
+build/bmb-fw-sim/bmb-pins.inc: build/bmb-media-sim/stamp
+	@:
+
+# BM-B M1 UEFI app, one image per step: make bmb BMB_STEP=<2|3|4|6|7|8> [BMB_FW=570].
+BMB_STEP ?= 2
+BMB_DEFS ?=
+BMB_TAG ?=
+BMB_PROBE ?=
+ifeq ($(BMB_PROBE),1)
+BMB_PROBE_DEF := -DBMB_PROBE=1
+BMB_PROBE_TAG := -probe
+BMB_AUDIT_FLAGS := --probe
+endif
+BMB_OUT := build/bmb-$(BMB_FW)-s$(BMB_STEP)$(BMB_PROBE_TAG)$(BMB_TAG)
+BMB_SRC := drivers/nvidia_gb20x/bmb.asm $(wildcard drivers/nvidia_gb20x/*.inc) efi_header.inc \
+	drivers/nvidia_ga10x/r610_rpc.asm drivers/nvidia_ga10x/radix3.asm drivers/nvidia_ga10x/r610_structs.inc ../kernels/sm86/dense/hello_kernel.inc ../kernels/sm86/dense/nvrm_consts.inc ../kernels/sm86/dense/sass_sm86.inc ../kernels/sm86/dense/qmd_v5_table.inc
+
+bmb: $(BMB_OUT)/bmb.iso $(BMB_OUT)/bmb.img
+
+.PHONY: $(BMB_OUT)/nasm.flags.force
+$(BMB_OUT)/nasm.flags: $(BMB_OUT)/nasm.flags.force
+	mkdir -p $(BMB_OUT)
+	@printf '%s\n' '$(BMB_STEP) $(BMB_FW) $(BMB_PROBE_DEF) $(BMB_DEFS)' > $@.tmp
+	@cmp -s $@ $@.tmp 2>/dev/null && rm -f $@.tmp || mv -f $@.tmp $@
+
+$(BMB_OUT)/BOOTX64.EFI: $(BMB_SRC) $(BMB_PINS_DIR)/bmb-pins.inc $(BMB_OUT)/nasm.flags
+	mkdir -p $(@D)
+	nasm -Werror -I$(BMB_PINS_DIR)/ -I../kernels/sm86/dense/ -DBMB_STEP=$(BMB_STEP) -DBMB_FW=$(BMB_FW) $(BMB_PROBE_DEF) $(BMB_DEFS) -f bin $< -o $@
+
+$(BMB_OUT)/optical/esp.img: $(BMB_OUT)/BOOTX64.EFI $(BMB_MEDIA)/stamp
+	mkdir -p $(@D)
+	rm -f $@
+	truncate -s 100M $@
+	mkfs.fat -F 32 -n BMB $@ >/dev/null
+	mmd -i $@ ::/EFI ::/EFI/BOOT ::/BMB
+	mcopy -i $@ $< ::/EFI/BOOT/
+	mcopy -i $@ $(BMB_MEDIA)/BMB/* ::/BMB/
+
+$(BMB_OUT)/bmb.iso: $(BMB_OUT)/optical/esp.img
+	xorriso -as mkisofs -quiet -V BMB -e esp.img -no-emul-boot -o $@ $(BMB_OUT)/optical
+
+$(BMB_OUT)/bmb.img: $(BMB_OUT)/optical/esp.img
+	rm -f $@
+	truncate -s 102M $@
+	sgdisk -o -n 1:2048:+100M -t 1:ef00 -c 1:BMB $@ >/dev/null
+	dd if=$< of=$@ bs=1M seek=1 conv=notrunc status=none
+
+bmb-audit: $(BMB_OUT)/BOOTX64.EFI
+	python3 tests/bmb_audit.py $(BMB_STEP) $< $(BMB_AUDIT_FLAGS)
+
+# Build and binary-audit every BM-B M1 hardware step (no firmware blobs needed)
+bmb-audit-all:
+	@set -e; for s in 2 3 4 6 7 8 9; do \
+		$(MAKE) build/bmb-$(BMB_FW)-s$$s/BOOTX64.EFI BMB_STEP=$$s BMB_FW=$(BMB_FW); \
+		python3 tests/bmb_audit.py $$s build/bmb-$(BMB_FW)-s$$s/BOOTX64.EFI --fw $(BMB_FW); \
+	done
+	$(MAKE) build/bmb-$(BMB_FW)-s7-probe/BOOTX64.EFI BMB_STEP=7 BMB_FW=$(BMB_FW) BMB_PROBE=1
+	python3 tests/bmb_audit.py 7 build/bmb-$(BMB_FW)-s7-probe/BOOTX64.EFI --fw $(BMB_FW) --probe
+
+# Run M1 QEMU/OVMF simulation suite (normal boot, IOMMU, RM allocs, timeout & fault unloads; zero proprietary blobs)
+BMB_SIM_JOBS ?= 4
+bmb-sim-m1: build/bmb-media-sim/stamp build/bmb-fw-sim/bmb-pins.inc
+	python3 tests/bmb_sim_suite.py --fw 610 --synth --jobs $(BMB_SIM_JOBS) --only nogpu-iso s2 s3 iommu-s3 s4 s6 s7 fault-8 fault-10 s8 s8-fault-24 s8-fault-25 s8-fault-26
+
+# Run M2 QEMU/OVMF simulation suite (S9 channels/hello/DMA + fault/unload paths; zero proprietary blobs)
+bmb-sim-m2: build/bmb-media-sim/stamp build/bmb-fw-sim/bmb-pins.inc
+	python3 tests/bmb_sim_suite.py --fw 610 --synth --jobs $(BMB_SIM_JOBS) --only s9 s9-fault-26 s9-fault-27 s9-fault-28 s9-fault-30
+
+bmb-blobs-test:
+	python3 tests/test_bmb_blobs.py "$(BMB_OGKM)" $(BMB_OGKM620) $(BMB_OGKM570)
 
 build/%.o: $(DRV_DIR)/%.asm $(DRV_DIR)/r610_structs.inc build/.gsp-chip-$(GSP_CHIP) | build
 	nasm -Wall -Werror $(TARGET_DEFINES) -f elf64 $< -o $@
@@ -221,11 +386,19 @@ build/replay_dhcp: $(FUZZ_DIR)/fuzz_dhcp.c build/dhcp_shim.o $(FUZZ_DIR)/fuzz_gu
 build/fuzz_selftest: $(FUZZ_DIR)/fuzz_selftest.c $(FUZZ_DIR)/fuzz_guard.h | build
 	$(FUZZ_CC) -O1 -g -I$(FUZZ_DIR) $< -o $@
 
-fuzz-replay: build/fuzz_selftest build/replay_http build/replay_json build/replay_dhcp
+build/http_get_shim.o: $(FUZZ_DIR)/http_get_shim.asm load/http_get.inc load/load_bss.inc load/bm_model.inc | build
+	nasm -Werror $(NASMFLAGS) -f elf64 -I. $< -o $@
+build/replay_http_get: $(FUZZ_DIR)/fuzz_http_get.c build/http_get_shim.o $(FUZZ_DIR)/fuzz_guard.h | build
+	$(FUZZ_CC) -O1 -g -DREPLAY_MAIN -fsanitize=address -I$(FUZZ_DIR) $< build/http_get_shim.o -Wl,-z,noexecstack -o $@
+build/fuzz_http_get: $(FUZZ_DIR)/fuzz_http_get.c build/http_get_shim.o $(FUZZ_DIR)/fuzz_guard.h | build
+	$(FUZZ_CC) -O1 -g -fsanitize=fuzzer,address -I$(FUZZ_DIR) $< build/http_get_shim.o -Wl,-z,noexecstack -o $@
+
+fuzz-replay: build/fuzz_selftest build/replay_http build/replay_json build/replay_dhcp build/replay_http_get
 	./build/fuzz_selftest
 	./build/replay_http $(FUZZ_DIR)/corpus/http/*
 	./build/replay_json $(FUZZ_DIR)/corpus/json/*
 	./build/replay_dhcp $(FUZZ_DIR)/corpus/dhcp/*
+	./build/replay_http_get $(FUZZ_DIR)/corpus/http_get/*
 
 build/fuzz_http: $(FUZZ_DIR)/fuzz_http.c build/http_shim.o $(FUZZ_DIR)/fuzz_guard.h | build
 	$(FUZZ_CC) -O1 -g -fsanitize=fuzzer,address -I$(FUZZ_DIR) $< build/http_shim.o -Wl,-z,noexecstack -o $@
@@ -235,11 +408,12 @@ build/fuzz_dhcp: $(FUZZ_DIR)/fuzz_dhcp.c build/dhcp_shim.o $(FUZZ_DIR)/fuzz_guar
 	$(FUZZ_CC) -O1 -g -fsanitize=fuzzer,address -I$(FUZZ_DIR) $< build/dhcp_shim.o -Wl,-z,noexecstack -o $@
 
 # Fuzz into a scratch copy so the committed corpus stays pristine.
-fuzz: build/fuzz_http build/fuzz_json build/fuzz_dhcp
+fuzz: build/fuzz_http build/fuzz_json build/fuzz_dhcp build/fuzz_http_get
 	rm -rf build/corpus && cp -r $(FUZZ_DIR)/corpus build/corpus
 	./build/fuzz_http -max_total_time=$(FUZZ_SECONDS) -max_len=24576 -dict=$(FUZZ_DIR)/http.dict build/corpus/http
 	./build/fuzz_json -max_total_time=$(FUZZ_SECONDS) -max_len=24576 -dict=$(FUZZ_DIR)/json.dict build/corpus/json
 	./build/fuzz_dhcp -max_total_time=$(FUZZ_SECONDS) -max_len=1200  -dict=$(FUZZ_DIR)/dhcp.dict build/corpus/dhcp
+	./build/fuzz_http_get -max_total_time=$(FUZZ_SECONDS) -max_len=8192 -dict=$(FUZZ_DIR)/http.dict build/corpus/http_get
 
 clean:
 	rm -rf build

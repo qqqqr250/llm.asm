@@ -286,6 +286,10 @@ form("IADD[.X:46]", 0x60800000051c2426, "{D}[.CC:50], {A}, c[{X}][{K}]")
 # nvdisasm spells IADD with a negated first source and a constant as ISUB.
 form("ISUB[.X:46]", 0x609000002a1c080a, "{D}[.CC:50], c[{X}][{K}], {A}")
 form("IADD[.X:46]", 0xc080000000000001, "{D}[.CC:50], {A}, {I}")
+# nvdisasm spells IADD with a negated second source as ISUB. Negating both
+# sources (bits 51 and 52) is .PO instead, so each negation is its own form.
+form("ISUB[.X:46]", 0xe0880000021c0036, "{D}[.CC:50], {A}, {B}")
+form("ISUB[.X:46]", 0x60880000051c2426, "{D}[.CC:50], {A}, c[{X}][{K}]")
 form("IADD32I", 0x40000000009c102d, "{D}[.CC:55], {A}, {N}")
 form("ISCADD", 0x60c40800281c000a, "{D}[.CC:50], {A}, c[{X}][{K}], {H}")
 form("ISCADD", 0xe0c0000000000002, "{D}[.CC:50], {A}, {B}, {H}")
@@ -295,14 +299,24 @@ for sign, sbits in [("", 1 << 51 | 1 << 56), (".U32.U32", 0)]:
         for x, xbit in [("", 0), (".X", 1 << 52)]:
             name = f"IMAD{sign}{hi}{x}"
             extra = sbits | hbit | xbit
-            form(name, 0x50000c002a1c000a | extra, "{D}[.CC:50], {A}, c[{X}][{K}], {C}")
-            form(name, 0x90000c00289c000e | extra, "{D}[.CC:50], {A}, {C}, c[{X}][{K}]")
-            form(name, 0xd000000000000002 | extra, "{D}[.CC:50], {A}, {B}, {C}")
+            # Bit 55 negates the product and bit 54 the addend; both
+            # together are .PO, so the addend's negation is its own form.
+            form(name, 0x50000c002a1c000a | extra, "{D}[.CC:50], [-:55]{A}, c[{X}][{K}], {C}")
+            form(name, 0x90000c00289c000e | extra, "{D}[.CC:50], [-:55]{A}, {C}, c[{X}][{K}]")
+            form(name, 0xd000000000000002 | extra, "{D}[.CC:50], [-:55]{A}, {B}, {C}")
+            form(name, 0xa000000000000001 | extra, "{D}[.CC:50], [-:55]{A}, {I}, {C}")
+            neg = extra | 1 << 54
+            form(name, 0x50000c002a1c000a | neg, "{D}[.CC:50], {A}, c[{X}][{K}], -{C}")
+            form(name, 0x90000c00289c000e | neg, "{D}[.CC:50], {A}, {C}, -c[{X}][{K}]")
+            form(name, 0xd000000000000002 | neg, "{D}[.CC:50], {A}, {B}, -{C}")
+            form(name, 0xa000000000000001 | neg, "{D}[.CC:50], {A}, {I}, -{C}")
 for sign, sbits in [("", 3 << 43), (".U32.U32", 0)]:
     for hi, hbit in [("", 0), (".HI", 1 << 42)]:
         form(f"IMUL{sign}{hi}", 0xe1c0000000000002 | sbits | hbit, "{D}, {A}, {B}")
         form(f"IMUL{sign}{hi}", 0x61c0000000000002 | sbits | hbit, "{D}, {A}, c[{X}][{K}]")
         form(f"IMUL{sign}{hi}", 0xc1c0000000000001 | sbits | hbit, "{D}, {A}, {I}")
+for sign, sbits in [("", 3 << 57), (".U32.U32", 0)]:
+    form(f"IMUL32I{sign}[.HI:56]", 0x28000001f41c001a | sbits, "{D}[.CC:55], {A}, {L}")
 for op, code in [("AND", 0), ("OR", 1), ("XOR", 2), ("PASS_B", 3)]:
     form(f"LOP.{op}", 0xe2000000001c0c0e | code << 44, "{D}, [~:42]{A}, [~:43]{B}")
     form(f"LOP.{op}", 0x6200000000000002 | code << 44, "{D}, [~:42]{A}, [~:43]c[{X}][{K}]")
@@ -318,6 +332,9 @@ form("SHF.L", 0xb7c02000011ffc21, "{D}, {A}, {Y}, {C}")
 form("SHF.R", 0xc7c3fc00029c0021, "{D}, {A}, {Y}, {C}")
 form("POPC", 0xc84003ffff9c0c0d, "{D}, {A}, {I}")
 form("PRMT", 0xb600087ffb9ffc0d, "{D}, {A}, {I}, {C}")
+# BFI D, A, B, C inserts A's low bits into C: B holds the position in bits
+# 0-7 and the width in bits 8-15.
+form("BFI", 0xb783fc01811c0001, "{D}[.CC:50], {A}, {I}, {C}")
 for name, sign in [("IMNMX", 1 << 51), ("IMNMX.U32", 0)]:
     form(name, 0xe100000000000002 | sign, "{D}, {A}, {B}, {R}")
     form(name, 0x6100000000000002 | sign, "{D}, {A}, c[{X}][{K}], {R}")
@@ -330,6 +347,10 @@ for sign, code in [("S8", 0x882e), ("U8", 0x080a)]:
     for byte in range(4):
         sel = f".B{byte}" if byte else ""
         form(f"I2F.F32.{sign}", 0xe5c00000011c0000 | code | byte << 44, "{D}, {B}" + sel)
+# F2F.F32.F16 widens the low half (.H1: the high half). Bits 10-11 and 12-13
+# hold the destination and source types, 42-43 the rounding.
+form("F2F[.FTZ:47].F32.F16[.SAT:53]", 0xe5400000061c180e,
+     "{D}[.CC:50], [-:48][|:52]{B}[.H1:44][|:52]")
 form("F2I.S32.F32.TRUNC", 0xe5800c00039c680a, "{D}, {B}")
 form("F2I.U32.F32.TRUNC", 0xe5800c0000002802, "{D}, {B}")
 
@@ -370,6 +391,21 @@ for cmp, cond in enumerate(ICMP):
             form(name, 0xdb001c007f9c003e | bits, "{P}, {Q}, {A}, {B}, {R}")
             form(name, 0x5b001c002a1c001e | bits, "{P}, {Q}, {A}, c[{X}][{K}], {R}")
             form(name, 0xb3001c00321c081d | bits, "{P}, {Q}, {A}, {I}, {R}")
+# ICMP D, A, B, C: D = (C cond 0) ? A : B. ISET writes the comparison as
+# 0xffffffff or 0 (1.0 or 0 with .BF).
+for cmp, cond in enumerate(ICMP):
+    for suffix, signed in [("", 1 << 51), (".U32", 0)]:
+        bits = cmp << 52 | signed
+        clear = ~(7 << 52 | 1 << 51 | 3 << 48) & WORD
+        form(f"ICMP.{cond}{suffix}", 0xda181c00021c002a & clear | bits, "{D}, {A}, {B}, {C}")
+        form(f"ICMP.{cond}{suffix}", 0x5a181c00021c002a & clear | bits, "{D}, {A}, c[{X}][{K}], {C}")
+        form(f"ICMP.{cond}{suffix}", 0xb228000088dc1415 & clear | bits, "{D}, {A}, {I}, {C}")
+        for bop, bool_code in enumerate(BOOL):
+            name = f"ISET[.BF:47].{cond}{suffix}.{bool_code}"
+            b = bits | bop << 48
+            form(name, 0xda981c00021c002a & clear | b, "{D}, {A}, {B}, {R}")
+            form(name, 0x5a981c00021c002a & clear | b, "{D}, {A}, c[{X}][{K}], {R}")
+            form(name, 0xb2a8000088dc1415 & clear | b, "{D}, {A}, {I}, {R}")
 FA = "[-:46][|:9]{A}[|:9]"
 for cmp, cond in enumerate(FCMP):
     for bop, bool_code in enumerate(BOOL):
@@ -379,6 +415,27 @@ for cmp, cond in enumerate(FCMP):
         form(name, 0xb5801c04001c121d | bits, "{P}, {Q}, " + FA + ", {F}, {R}")
         form(name, 0x5d80000000000002 | bits,
              "{P}, {Q}, " + FA + ", [-:8][|:47]c[{X}][{K}][|:47], {R}")
+
+# FCMP D, A, B, C: D = (C cond 0.0) ? A : B. FSET writes the comparison as
+# 0xffffffff or 0 (1.0 or 0 with .BF). Its immediate form is
+# shorter: bits 47 and 56 there are not |B| and -B.
+# nvdisasm leaves out FCMP's default condition, GT.
+for cmp, cond in enumerate(FCMP):
+    clear = ~(0xf << 51) & WORD
+    name = "FCMP" + ("" if cond == "GT" else "." + cond) + "[.FTZ:50]"
+    form(name, 0xdd581c00021c001e & clear | cmp << 51, "{D}, {A}, {B}, {C}")
+    form(name, 0x5d581c00021c001e & clear | cmp << 51, "{D}, {A}, c[{X}][{K}], {C}")
+    form(name, 0xb5580000041ffc1d & clear | cmp << 51, "{D}, {A}, {F}, {C}")
+    for bop, bool_code in enumerate(BOOL):
+        name = f"FSET[.BF:55].{cond}[.FTZ:58].{bool_code}"
+        b = cmp << 51 | bop << 48
+        fa = "[-:46][|:57]{A}[|:57]"
+        form(name, 0xc0101c00021c0022 & ~(0xf << 51 | 3 << 48) & WORD | b,
+             "{D}, " + fa + ", [-:56][|:47]{B}[|:47], {R}")
+        form(name, 0x40101c00021c0022 & ~(0xf << 51 | 3 << 48) & WORD | b,
+             "{D}, " + fa + ", [-:56][|:47]c[{X}][{K}][|:47], {R}")
+        form(name, 0x88081dfc001c0039 & ~(0xf << 51 | 3 << 48) & WORD | b,
+             "{D}, " + fa + ", {F}, {R}")
 
 # Memory.
 SIZES = (".U8", ".S8", ".U16", ".S16", "", ".64", ".128", ".U.128")

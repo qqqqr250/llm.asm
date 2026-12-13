@@ -19,6 +19,19 @@ permissions:
   contents: read
 
 jobs:
+  arm64-kernels:
+    name: ARMv8-A math and Q8_0 (Cortex-A72, QEMU)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install AArch64 binutils and user-mode emulator
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends binutils-aarch64-linux-gnu qemu-user python3-numpy
+      - name: Check the baseline kernels against NumPy
+        run: make -C shared/arm64 test
+
   engine:
     name: 00-engine (Linux x86-64)
     runs-on: ubuntu-latest
@@ -28,11 +41,21 @@ jobs:
       - name: Install toolchain
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends nasm binutils qemu-system-x86 ipxe-qemu ovmf xorriso mtools dosfstools gdisk
+          sudo apt-get install -y --no-install-recommends nasm binutils qemu-system-x86 ipxe-qemu ovmf xorriso mtools dosfstools gdisk python3-numpy
       - name: Build static Linux targets and verify SM86 kernels
         run: make -C 00-engine verify-static verify-sass
+      - name: Build static Linux targets and verify Volta SM70 kernels and CPU tests
+        run: |
+          make -C 00-engine TARGET=nvidia-gv100 TARGET_BIN=bin/nvidia-gv100 verify-static verify-sass
+          make -C 00-engine/kernels/sm70/dense test-gguf-cpu test-sampling
       - name: Test SASS codec and instruction hazards
         run: python3 -B -m unittest discover -s 00-engine/tools/sass-toolchain
+      - name: Test functional SASS emulator against in-tree dense kernels
+        run: make -C 00-engine/kernels/sm86/qwen35-moe test-emu
+      - name: Check SM120 decode verification scripts
+        run: make -C 00-engine/kernels/sm86/qwen35-moe test-decode-checks
+      - name: Test SM120 prefill references (Chunkwise WY DeltaNet + MoE HMMA simulator)
+        run: make -C 00-engine/kernels/sm86/qwen35-moe test-prefill-ref
       - name: Test Safetensors shard merge
         run: python3 -B scripts/test_merge_safetensors.py
       - name: Test Tiny C and the bare-metal HTTP handler
@@ -46,9 +69,44 @@ jobs:
         run: |
           make bmnet
           make bmnet-test
+          make netprobe
+          make netprobe-test
+          make test-bmload
+          make bmload-test
       - name: x86-64 baseline host build (SSE2=1), ISA scan and parity with the AVX2 build
         working-directory: 00-engine/kernels/sm86/dense
         run: make -j2 verify-sse2 test-sse2-parity
+      - name: Build and binary-audit GB202 BM-B M1 UEFI images (S2-S8)
+        working-directory: 00-engine/baremetal
+        run: make bmb-audit-all
+
+  bmb-sim:
+    name: GB202 BM-B M1 QEMU/OVMF sim suite
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends nasm binutils qemu-system-x86 ovmf xorriso mtools dosfstools
+      - name: Run M1 QEMU/OVMF simulation suite (S2-S8 + fault/timeout paths)
+        working-directory: 00-engine/baremetal
+        run: make bmb-sim-m1 BMB_SIM_JOBS=4
+
+  bmb-sim-m2:
+    name: GB202 BM-B M2 QEMU/OVMF sim suite
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends nasm binutils qemu-system-x86 ovmf xorriso mtools dosfstools
+      - name: Run M2 QEMU/OVMF simulation suite (S9 channels, hello kernel, DMA copy, fault paths)
+        working-directory: 00-engine/baremetal
+        run: make bmb-sim-m2 BMB_SIM_JOBS=4
 
   # The SSE2=1 build's tests on an emulated Westmere CPU (no AVX). Pinned to
   # Ubuntu 24.04: the tests run the runner's own python3 under qemu-user, and on
@@ -80,6 +138,10 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7
+      - name: Install NumPy
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends python3-numpy
       - name: Fetch CUDA 11.4.152 nvdisasm and ptxas
         run: |
           base=https://developer.download.nvidia.com/compute/cuda/redist
@@ -95,7 +157,9 @@ jobs:
           tar -xJf cuda_nvcc-linux-x86_64-11.4.152-archive.tar.xz --strip-components=2 cuda_nvcc-linux-x86_64-11.4.152-archive/bin/ptxas
           ./nvdisasm --version | tail -n 1
           ./ptxas --version | tail -n 1
-      - name: Build the GK210 host helpers and verify the SM37 smoke pack
+      - name: Build the GK210 host helpers and verify the SM37 kernel pack
+        env:
+          PTXAS_SM37: ${{ runner.temp }}/cuda114/ptxas
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends nasm binutils
@@ -108,6 +172,11 @@ jobs:
           NVDISASM_SM37: ${{ runner.temp }}/cuda114/nvdisasm
           PTXAS_SM37: ${{ runner.temp }}/cuda114/ptxas
         run: python3 -B -m unittest -v test_toolchain.KeplerTests
+      - name: Test the SM37 emulator on SASS that ptxas compiles, against NumPy
+        working-directory: 00-engine/tools/sass-toolchain
+        env:
+          PTXAS_SM37: ${{ runner.temp }}/cuda114/ptxas
+        run: python3 -B -m unittest -v test_kepler_emu
 
   # Fuzz the untrusted on-wire parsers (HTTP headers, chat JSON, DHCP options, and the 02 network
   # stack's frames and DHCP messages) with a
@@ -308,6 +377,15 @@ jobs:
       - name: Build the OS kernel with networking (NET=1)
         run: make os NET=1
 
+      - name: Build the OS kernel with the token log (TLOG=1)
+        run: make os TLOG=1
+
+      - name: Build the OS kernel with the token log over the network (TLOG=1 NET=1)
+        run: make os TLOG=1 NET=1
+
+      - name: Build the network test image (make nettest)
+        run: make nettest
+
       - name: Enable KVM
         run: |
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' \
@@ -381,6 +459,12 @@ jobs:
         run: |
           python3 scripts/test_qemu_boot.py net --accel kvm --kernel build/asm-llm-os-net.elf \
             --model "$MODEL" --ram "$RAM" --log "build/ci-logs/net-$SIZE.log"
+
+      - name: Token log over the network (/tlog send and /tlog load against tools/tokhost.py)
+        if: matrix.size == '0.6b' && matrix.quant == 'q8_0'
+        run: |
+          python3 scripts/test_qemu_boot.py tlog --accel kvm --kernel build/asm-llm-os-tlog-net.elf \
+            --model "$MODEL" --ram "$RAM" --log "build/ci-logs/tlog-$SIZE.log"
 
       - name: Build the GRUB ISO and boot it
         if: matrix.size == '0.6b' && matrix.quant == 'q8_0'
