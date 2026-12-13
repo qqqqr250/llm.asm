@@ -118,6 +118,11 @@ qemu-system-x86_64 -enable-kvm -cpu host -m 2G -smp 16 \
   -cdrom build/asm-llm-os.iso -nographic
 ```
 
+With `02-baremetal-os/secureboot/db.key.pem` present, `make os-iso` also signs
+GRUB's EFI loader, so the ISO boots with Secure Boot on a machine that trusts the
+project certificate (see [Secure Boot](#secure-boot)); BIOS boots and unsigned
+builds are unchanged.
+
 UEFI has no VGA text mode. On a UEFI boot GRUB hands the kernel the firmware's GOP framebuffer (`gfxpayload=keep`), and `fbcon.asm` draws the same 80x25 colour console on it: 8x16 cells from the public-domain font8x8 glyphs, scaled 2x on screens of at least 1280x800, centred. 24 and 32 bpp direct-RGB modes below 4 GiB are supported. Other modes, or no framebuffer, fall back to the serial console. BIOS boots are unchanged and keep real VGA text mode. To see the screen under OVMF, drop `-nographic` and add `-serial stdio`. On a UEFI board the firmware's USB-to-PS/2 emulation is usually off, so the kernel drives a USB keyboard on an xHCI controller itself (`shared/usb/usb2ps2.asm` on top of `shared/usb/xhci.asm`: boot-protocol keyboards, no hubs, devices present at boot) and feeds the same scancode path as the i8042. A PS/2 keyboard and COM1 serial work as before; a board with no COM1 is handled.
 
 ### Option C: Deploying on Proxmox VE (0 GB Disk VM)
@@ -278,6 +283,18 @@ loader needs a signature. Signatures are checked with `scripts/sign_efi.py`
 the Authenticode layout UEFI firmware expects: a bare `SpcIndirectDataContent`
 SEQUENCE in the encapsulated content and a `messageDigest` over that structure's
 value, exactly like Microsoft-signed binaries.
+
+The hybrid ISO (`make os-iso`) boots through GRUB, not through this loader, so
+`scripts/mkiso.sh` signs GRUB's own `BOOTX64.EFI` when the key is present. GRUB's
+UEFI binary is generated in-process by `grub-mkrescue` inside the El Torito image
+(`efi.img`), so the script extracts that image, signs the loader in it with
+`mtools`, and splices it back with `xorriso -boot_image any replay` (which
+re-emits the El Torito catalog, the MBR/GPT system area and the BIOS boot info
+table that a plain file replacement would drop). The script then re-extracts the
+loader from the finished ISO and checks it with `sign_efi.py verify`. Such an ISO
+boots with Secure Boot on a machine whose `db` already trusts the certificate —
+the same enrollment as for the installer image — and BIOS boots are unaffected.
+Without the key the ISO is built unsigned, exactly as before.
 
 ### Package index contract
 

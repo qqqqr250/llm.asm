@@ -424,7 +424,8 @@ os-check: $(OS_ELF)
 	wc -l $(P2_DIR)/*.asm $(P2_DIR)/*.inc $(P2_DIR)/linker.ld
 
 os-iso: $(OS_ELF)
-	bash scripts/mkiso.sh "$(OS_ELF)" "$(MODEL)" "$(OS_ISO)" '$(CMDLINE)'
+	SECUREBOOT_KEY="$(SECUREBOOT_KEY)" SECUREBOOT_CRT="$(SECUREBOOT_CRT)" \
+		bash scripts/mkiso.sh "$(OS_ELF)" "$(MODEL)" "$(OS_ISO)" '$(CMDLINE)'
 
 # Scan built binaries for instructions outside the selected baseline.
 #   AVX1=1: Phase 1 + Phase 2 binaries against the AVX1 (Sandy Bridge) profile
@@ -448,7 +449,9 @@ MODEL2  ?= models/qwen35-2b-q8_0-v3.asmbin
 os-iso-dual:
 	$(MAKE) os
 	$(MAKE) os-qwen35
-	KERNEL2=$(BUILD)/asm-llm-os-qwen35.elf MODEL2="$(MODEL2)" bash scripts/mkiso.sh $(BUILD)/asm-llm-os.elf "$(MODEL)" $(BUILD)/asm-llm-os-dual.iso '$(CMDLINE)'
+	KERNEL2=$(BUILD)/asm-llm-os-qwen35.elf MODEL2="$(MODEL2)" \
+		SECUREBOOT_KEY="$(SECUREBOOT_KEY)" SECUREBOOT_CRT="$(SECUREBOOT_CRT)" \
+		bash scripts/mkiso.sh $(BUILD)/asm-llm-os.elf "$(MODEL)" $(BUILD)/asm-llm-os-dual.iso '$(CMDLINE)'
 
 os-run: $(OS_ELF)
 	qemu-system-x86_64 $(QEMU_ACCEL) -m $(RAM) -smp $(SMP) \
