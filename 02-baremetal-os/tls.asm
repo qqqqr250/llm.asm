@@ -229,7 +229,10 @@ tls_patch16:
     ret
 
 ; ---------------------------------------------------------------------------
-; Randomness: RDRAND when present, xorshift64* fallback.
+; Randomness: RDRAND on the AVX2 build, xorshift64* on the baseline builds.
+; The SSE2 (Westmere) and AVX1 (Sandy Bridge) profiles predate RDRAND, so the
+; instruction is not emitted there at all: isa-check rejects it statically, and
+; on those CPUs it would fault even behind a runtime feature test.
 ; void tls_random(rdi=out, esi=len)  (len should be a multiple of 8)
 ; ---------------------------------------------------------------------------
 tls_random:
@@ -247,13 +250,15 @@ tls_random:
 .loop:
     test    r12d, r12d
     jz      .done
+%if !AVX1 && !SSE2
     mov     ecx, 8
 .try:
     rdrand  rax
     jc      .got
     dec     ecx
     jnz     .try
-    mov     rax, [rel tls_rng_state]
+%endif
+.mix:
     mov     rdx, rax
     shl     rdx, 13
     xor     rax, rdx
