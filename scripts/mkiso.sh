@@ -94,7 +94,7 @@ patch_uefi_image() {
     done
 
     xorriso -indev "$in_iso" -outdev "$patched" \
-        -map "$efi_img" "$efi_path" \
+        -update "$efi_img" "$efi_path" \
         ${extra[@]+"${extra[@]}"} \
         -boot_image any replay
     mv -f "$patched" "$out_iso"
