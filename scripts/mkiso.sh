@@ -71,6 +71,8 @@ patch_uefi_image() {
         return 0
     fi
 
+    chmod u+w "$efi_img"   # xorriso -extract restores the ISO's read-only mode
+
     if ! have_sb_key; then
         echo "[mkiso] note: no Secure Boot key at $SB_KEY; the GRUB loader stays unsigned" >&2
         mv -f "$in_iso" "$out_iso"
