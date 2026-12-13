@@ -25,9 +25,13 @@ def atomic_output(out_path: str, *, preserve: Optional[os.stat_result] = None):
             fd = out.fileno()
             if preserve is not None:
                 tmp_stat = os.fstat(fd)
-                if (tmp_stat.st_uid, tmp_stat.st_gid) != (preserve.st_uid, preserve.st_gid):
+                # Windows has neither fchown nor fchmod: there is no owner or
+                # POSIX access mode to carry over, so the replace is enough.
+                if hasattr(os, "fchown") and \
+                        (tmp_stat.st_uid, tmp_stat.st_gid) != (preserve.st_uid, preserve.st_gid):
                     os.fchown(fd, preserve.st_uid, preserve.st_gid)
-                os.fchmod(fd, preserve.st_mode & 0o777)
+                if hasattr(os, "fchmod"):
+                    os.fchmod(fd, preserve.st_mode & 0o777)
             os.fsync(fd)
         os.replace(tmp_path, out_path)
     except BaseException:

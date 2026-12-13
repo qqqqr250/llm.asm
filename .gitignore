@@ -1,5 +1,6 @@
 .DS_Store
 .env
+02-baremetal-os/secureboot/*.key.pem
 *.o
 *.bin
 *.asmbin

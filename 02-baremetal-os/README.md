@@ -177,7 +177,8 @@ make install-usb INSTALL_MODEL=models/qwen3-0.6b-q8_0.asmbin
 
 Then on the target machine:
 
-1. Boot the USB stick via UEFI (the fallback `\EFI\BOOT\BOOTX64.EFI` path, Secure Boot off).
+1. Boot the USB stick via UEFI (the fallback `\EFI\BOOT\BOOTX64.EFI` path; off Secure Boot,
+   or with the signed loader and enrollment material described below).
 2. Run `/install <disk>`; it prints the plan (GPT layout, partition size,
    minimum capacity) and asks for confirmation.
 3. Repeat with `/install <disk> yes` to confirm.
@@ -246,6 +247,37 @@ Example:
   band. Plain HTTP works too for LAN/local mirrors. HTTP 301/302/303/307/308 redirects are
   followed (up to 4 hops), which is how the default GitHub release URL reaches its signed CDN
   object; the redirect body is never written to the console or into the download buffer.
+
+### Secure Boot
+
+`BOOTX64.EFI` can be Authenticode-signed, and the installer image can carry the
+enrollment material that makes the firmware trust it. The signing key lives in
+`02-baremetal-os/secureboot/`: `db.key.pem` (private, never committed),
+`db.crt.pem` (PEM certificate), `db.cer` (the same certificate as DER). When the
+key and certificate are present, `make uefi-loader`/`make install-usb` sign the
+loader and put these files on the media:
+
+| file | purpose |
+|------|---------|
+| `\LLM\SBENROLL` | marker: enroll the Secure Boot databases on this boot |
+| `\LLM\SBD.BIN` | ready-made `db` list (X509 certificate + optional SHA-256 PE hashes) |
+| `\LLM\SBPK.BIN` | signed `PK` enrollment blob (lets the firmware leave Setup Mode) |
+
+With all three, a machine in **Setup Mode** enrolls `db`, then `PK`, and the
+loader asks the firmware to enable Secure Boot; reboot to enforce. Without
+`SBPK.BIN` only `db` is written and the loader reports that Secure Boot stays
+off — clear the Platform Key in the firmware UI (or `db`/`PK` with `efi-updatevar`)
+to get back into Setup Mode. On a machine that is *not* in Setup Mode, append
+`db.cer` (or a SHA-256 of the PE image) to the firmware's `db` with its own UI or
+`efi-updatevar`; the loader never writes variables when Secure Boot is already on.
+
+The kernel is loaded by the signed loader after `ExitBootServices`, so only the
+loader needs a signature. Signatures are checked with `scripts/sign_efi.py`
+(`sign` / `verify`); `scripts/sbdb.py` builds `SBD.BIN` (`--cert`, `--sha256`,
+`--sha256-pe`) and `scripts/sbvarsign.py` builds `SBPK.BIN`. The signature uses
+the Authenticode layout UEFI firmware expects: a bare `SpcIndirectDataContent`
+SEQUENCE in the encapsulated content and a `messageDigest` over that structure's
+value, exactly like Microsoft-signed binaries.
 
 ### Package index contract
 

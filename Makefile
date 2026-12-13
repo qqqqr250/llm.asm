@@ -194,6 +194,11 @@ UEFI_LOADER   := $(UEFI_BUILD)/BOOTX64.EFI
 INSTALL_USB   ?= $(BUILD)/asm-llm-os-install.img
 INSTALL_MODEL ?= $(BUILD)/fake.asmbin
 
+# Secure Boot: sign BOOTX64.EFI with the project key when it is present. The
+# public certificate is committed, the private key is not (secureboot/*.key.pem).
+SECUREBOOT_KEY ?= $(P2_DIR)/secureboot/db.key.pem
+SECUREBOOT_CRT ?= $(P2_DIR)/secureboot/db.crt.pem
+
 OS_OBJS := \
 	$(OS_BUILD)/boot.o \
 	$(OS_BUILD)/drivers.o \
@@ -397,8 +402,13 @@ uefi-loader: $(UEFI_LOADER)
 $(UEFI_BUILD):
 	mkdir -p $(UEFI_BUILD)
 
-$(UEFI_LOADER): $(P2_DIR)/uefi_loader.asm $(P2_DIR)/uefi_handoff.inc | $(UEFI_BUILD)
+$(UEFI_LOADER): $(P2_DIR)/uefi_loader.asm $(P2_DIR)/uefi_handoff.inc scripts/sign_efi.py | $(UEFI_BUILD)
 	nasm -f bin -w+all -I$(P2_DIR)/ -I$(SHARED_DIR)/ $(P2_DIR)/uefi_loader.asm -o $@
+	@if [ -f "$(SECUREBOOT_KEY)" ] && [ -f "$(SECUREBOOT_CRT)" ]; then \
+		python3 scripts/sign_efi.py sign $@ --key "$(SECUREBOOT_KEY)" --cert "$(SECUREBOOT_CRT)"; \
+	else \
+		echo "note: $(SECUREBOOT_KEY) not found; BOOTX64.EFI is unsigned"; \
+	fi
 
 # Installer USB image (bootable UEFI ESP with the install payload: loader+kernel+model).
 # Usage: make install-usb INSTALL_MODEL=/path/to/model.asmbin

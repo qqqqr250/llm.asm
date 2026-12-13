@@ -10,6 +10,10 @@ Layout written to the volume:
     \\LLM\\CMDLINE.TXT         kernel cmdline (optional)
     \\LLM\\MODEL.000 ...       .asmbin split into chunks (FAT32 max file size
                              is 4 GiB - 1; Qwen3-8B Q8_0 is ~8.7 GB)
+    \\LLM\\SB.CER              Secure Boot certificate (DER, optional)
+    \\LLM\\SBPK.BIN            signed PK enrollment blob (optional)
+    \\LLM\\SBD.BIN             db signature list: cert and/or file hashes
+    \\LLM\\SBENROLL           marker: enroll SB.CER while in Setup Mode
 
 The model is never copied to temporary chunk files: chunks are streamed from
 the source .asmbin straight into their clusters. All-zero 1 MiB blocks are
@@ -81,6 +85,17 @@ def main():
     ap.add_argument("--model", required=True)
     ap.add_argument("--out", required=True)
     ap.add_argument("--cmdline", default="")
+    ap.add_argument("--cert", default="",
+                    help="DER certificate copied to \\LLM\\SB.CER")
+    ap.add_argument("--pk-blob", default="",
+                    help="authenticated PK enrollment blob copied to "
+                         "\\LLM\\SBPK.BIN (see scripts/sbvarsign.py)")
+    ap.add_argument("--db-blob", default="",
+                    help="db payload (EFI_SIGNATURE_LIST set) copied to "
+                         "\\LLM\\SBD.BIN (see scripts/sbdb.py)")
+    ap.add_argument("--enroll", action="store_true",
+                    help="add \\LLM\\SBENROLL so the loader enrolls the cert "
+                         "when firmware is in Setup Mode")
     ap.add_argument("--spc", type=int, default=DEFAULT_SPC,
                     help="sectors per cluster; 0 picks the smallest workable size")
     ap.add_argument("--chunk-size", type=int, default=DEFAULT_CHUNK)
@@ -114,7 +129,9 @@ def main():
     else:
         if not stat.S_ISREG(destination.st_mode):
             sys.exit(f"{args.out}: image destination must be a regular file")
-        if any(os.path.samefile(args.out, src) for src in (args.loader, args.kernel, args.model)):
+        if any(os.path.samefile(args.out, src) for src in
+               filter(None, (args.loader, args.kernel, args.model, args.cert,
+                             args.pk_blob, args.db_blob))):
             sys.exit(f"{args.out}: image destination must differ from all inputs")
         if not (destination.st_mode & 0o222) or not os.access(args.out, os.W_OK):
             sys.exit(f"{args.out}: image destination is not writable")
@@ -123,6 +140,21 @@ def main():
         if len(cmd) > 1023:
             sys.exit("cmdline longer than 1023 bytes")
         llm.children.append(Node("CMDLINE.TXT", False, data=cmd, size=len(cmd)))
+    if args.cert:
+        llm.children.append(Node("SB.CER", False, src=args.cert,
+                                 size=os.path.getsize(args.cert)))
+    if args.enroll:
+        if not args.cert and not args.db_blob:
+            sys.exit("--enroll requires --cert or --db-blob")
+        marker = b"1\n"
+        llm.children.append(Node("SBENROLL", False, data=marker,
+                                 size=len(marker)))
+    if args.pk_blob:
+        llm.children.append(Node("SBPK.BIN", False, src=args.pk_blob,
+                                 size=os.path.getsize(args.pk_blob)))
+    if args.db_blob:
+        llm.children.append(Node("SBD.BIN", False, src=args.db_blob,
+                                 size=os.path.getsize(args.db_blob)))
     nchunks = math.ceil(model_size / args.chunk_size)
     if nchunks > 64:
         sys.exit("more than 64 model chunks (loader MAX_CHUNKS); raise --chunk-size")

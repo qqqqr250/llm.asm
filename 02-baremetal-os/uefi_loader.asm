@@ -42,6 +42,7 @@ default rel
 
 ; --- UEFI table offsets (x64) ---
 %define ST_CONOUT               64
+%define ST_RUNTIME_SERVICES     88
 %define ST_BOOTSERVICES         96
 %define ST_NUM_TABLES           104
 %define ST_CONFIG_TABLE         112
@@ -73,6 +74,14 @@ default rel
 %define EFI_FILE_MODE_READ      1
 %define EFI_LOAD_ERROR          0x8000000000000001
 %define EFI_OUT_OF_RESOURCES    0x8000000000000009
+
+; Runtime services (EFI_RUNTIME_SERVICES, x64): GetVariable / SetVariable
+%define RT_GET_VARIABLE         0x48
+%define RT_SET_VARIABLE         0x58
+; EFI_VARIABLE_NON_VOLATILE | BOOTSERVICE_ACCESS | RUNTIME_ACCESS
+%define EFI_VAR_NV_BS_RT        0x7
+; ... plus EFI_VARIABLE_TIME_BASED_AUTHENTICATED_WRITE_ACCESS (0x20)
+%define EFI_VAR_NV_BS_RT_AT     0x27
 
 %define READ_SLICE              (128 << 20)        ; progress dot every 128 MiB
 %define MAX_CHUNKS              64
@@ -208,6 +217,8 @@ efi_main:
     mov     [rel g_conout], rax
     mov     rax, [rdx + ST_BOOTSERVICES]
     mov     [rel g_bs], rax
+    mov     rax, [rdx + ST_RUNTIME_SERVICES]
+    mov     [rel g_rt], rax
 
     PRINT   s_banner
 
@@ -271,6 +282,9 @@ efi_main:
 
     ; ---- Optional \LLM\CMDLINE.TXT -----------------------------------------
     call    load_cmdline
+
+    ; ---- Secure Boot state + one-time certificate enrollment ----------------
+    call    secureboot_check
 
     ; ---- 2. Kernel ELF64 ---------------------------------------------------
     call    load_kernel
@@ -1343,6 +1357,399 @@ find_config_table:
     ret
 
 ; ----------------------------------------------------------------------------
+; Secure Boot: report state, and enroll \LLM\SB.CER when \LLM\SBENROLL is
+; present and the platform is in Setup Mode.
+;
+; This has to happen in boot services: the kernel runs after ExitBootServices
+; and never calls firmware again. The value written to PK/db is the UEFI
+; EFI_SIGNATURE_LIST shape firmware expects: X509 type GUID, empty header, then
+; an owner GUID followed by the DER certificate. db is what the firmware
+; matches the loader's PKCS#7 signature against; PK is what takes the platform
+; out of Setup Mode so Secure Boot actually enforces.
+; ----------------------------------------------------------------------------
+secureboot_check:
+    push    rbx
+    push    r12
+    push    r13
+    sub     rsp, 0x30
+
+    lea     rcx, [rel u_secureboot]
+    lea     rdx, [rel guid_global]
+    call    get_u8_var
+    mov     r12, rax
+    lea     rcx, [rel u_setupmode]
+    lea     rdx, [rel guid_global]
+    call    get_u8_var
+    mov     r13, rax
+
+    cmp     r12, 1
+    je      .on
+    cmp     r12, 0
+    jne     .unknown
+    cmp     r13, 1
+    je      .off_setup
+    PRINT   s_sb_off
+    jmp     .state_done
+.on:
+    PRINT   s_sb_on
+    jmp     .state_done
+.off_setup:
+    PRINT   s_sb_off_setup
+    jmp     .state_done
+.unknown:
+    PRINT   s_sb_unknown
+.state_done:
+
+    ; The marker makes enrollment explicit: booting alone never writes keys.
+    lea     rcx, [rel p_sb_enroll]
+    call    open_file
+    test    rax, rax
+    jz      .done
+    mov     rcx, rax
+    call    [rax + FILE_CLOSE]
+
+    cmp     r13, 1
+    je      .enroll
+    PRINT   s_sb_need_setup
+    jmp     .done
+.enroll:
+    call    enroll_secureboot_cert
+    test    eax, eax
+    jz      .enrolled
+    jmp     .done
+.enrolled:
+    PRINT   s_sb_enrolled
+.done:
+    add     rsp, 0x30
+    pop     r13
+    pop     r12
+    pop     rbx
+    ret
+
+; int get_u8_var(rcx = UCS-2 name, rdx = GUID) -> rax = 0/1, -1 on error
+get_u8_var:
+    push    rbx
+    sub     rsp, 0x30
+    mov     rbx, rcx
+    mov     qword [rel g_var_size], 8
+    lea     rax, [rel g_var_buf]
+    mov     [rsp + 0x20], rax
+    lea     r8, [rel g_var_attrs]
+    lea     r9, [rel g_var_size]
+    mov     rcx, rbx
+    mov     rax, [rel g_rt]
+    call    [rax + RT_GET_VARIABLE]
+    test    rax, rax
+    js      .err
+    cmp     qword [rel g_var_size], 1
+    jb      .err
+    movzx   eax, byte [rel g_var_buf]
+    test    eax, eax
+    jz      .ret
+    mov     eax, 1
+    jmp     .ret
+.err:
+    mov     rax, -1
+.ret:
+    add     rsp, 0x30
+    pop     rbx
+    ret
+
+; int enroll_secureboot_cert(void) -> eax = 0 ok, 1 failed
+;
+; Firmware only accepts PK/db as time-based authenticated variables, so the
+; data must start with EFI_VARIABLE_AUTHENTICATION_2 (EFI_TIME + a
+; WIN_CERTIFICATE_UEFI_GUID header) followed by the EFI_SIGNATURE_LIST.
+; In Setup Mode EDK2 skips the PKCS#7 check when PcdRequireSelfSignedPk is
+; FALSE (the default), so a well-formed header with an empty signature body
+; is enough to enroll.
+;
+; db is written before PK: enrolling PK leaves Setup Mode, after which db
+; updates are signature-verified and would be rejected.
+enroll_secureboot_cert:
+    push    rbx
+    push    r12
+    push    r13
+    push    r14
+    sub     rsp, 0x28
+
+    ; Preferred: the media ships a ready-made db payload (SBD.BIN) holding the
+    ; X509 certificate and, optionally, the SHA-256 of the loader itself. In
+    ; Setup Mode the firmware does not verify the PKCS#7 body, so the payload
+    ; is used verbatim.
+    lea     rcx, [rel p_sb_db]
+    call    open_file
+    test    rax, rax
+    jz      .legacy
+
+    mov     rbx, rax
+    mov     rcx, rbx
+    call    file_size
+    cmp     rax, 28
+    jb      .db_blob_bad
+    cmp     rax, 0x4000
+    ja      .db_blob_bad
+    mov     r12, rax                    ; blob size
+    lea     r13, [r12 + 40]             ; + EFI_TIME + WIN_CERTIFICATE_UEFI_GUID
+
+    mov     ecx, EFI_LOADER_DATA
+    mov     rdx, r13
+    lea     r8, [rel g_sig_list]
+    mov     rax, [rel g_bs]
+    call    [rax + BS_ALLOCATE_POOL]
+    test    rax, rax
+    js      .db_blob_bad
+    mov     rdi, [rel g_sig_list]
+
+    ; EFI_TIME: 2026-01-01 00:00:00 UTC
+    mov     word [rdi + 0], 2026
+    mov     byte [rdi + 2], 1
+    mov     byte [rdi + 3], 1
+    mov     dword [rdi + 4], 0          ; hour, minute, second, pad1
+    mov     dword [rdi + 8], 0          ; nanosecond
+    mov     word [rdi + 12], 0          ; timezone
+    mov     word [rdi + 14], 0          ; daylight, pad2
+
+    ; WIN_CERTIFICATE_UEFI_GUID with an empty CertData: in Setup Mode the
+    ; PKCS#7 body is not verified, so dwLength is just the 24-byte header.
+    mov     dword [rdi + 16], 24        ; dwLength
+    mov     word [rdi + 20], 0x0200     ; wRevision
+    mov     word [rdi + 22], 0x0EF1     ; WIN_CERT_TYPE_EFI_GUID
+    mov     rax, [rel guid_pkcs7]
+    mov     [rdi + 24], rax
+    mov     rax, [rel guid_pkcs7 + 8]
+    mov     [rdi + 32], rax
+
+    mov     rcx, rbx
+    lea     rdx, [rdi + 40]
+    mov     r8, r12
+    call    file_read
+    mov     r13, rax
+    mov     rcx, rbx
+    call    [rbx + FILE_CLOSE]
+    test    r13, r13
+    js      .err_db_blob_read
+
+    lea     r14, [r12 + 40]
+    lea     rcx, [rel u_db]
+    lea     rdx, [rel guid_image_db]
+    mov     r8d, EFI_VAR_NV_BS_RT_AT
+    mov     r9, r14
+    mov     rax, [rel g_sig_list]
+    mov     [rsp + 0x20], rax
+    mov     rax, [rel g_rt]
+    call    [rax + RT_SET_VARIABLE]
+    test    rax, rax
+    js      .db_err
+    mov     byte [rel g_sb_db_only], 1
+    jmp     .pk
+
+.db_blob_bad:
+    mov     rcx, rbx
+    call    [rbx + FILE_CLOSE]
+.legacy:
+    lea     rcx, [rel p_sb_cert]
+    call    open_file
+    test    rax, rax
+    jz      .err_cert
+    mov     rbx, rax
+    mov     rcx, rbx
+    call    file_size
+    cmp     rax, 16
+    jb      .close_cert_err
+    cmp     rax, 0x2000
+    ja      .close_cert_err
+    mov     r12, rax                    ; DER certificate size
+    lea     r13, [r12 + 44]             ; EFI_SIGNATURE_LIST + cert
+    lea     r14, [r13 + 40]             ; + EFI_TIME + WIN_CERTIFICATE_UEFI_GUID
+
+    mov     ecx, EFI_LOADER_DATA
+    mov     rdx, r14
+    lea     r8, [rel g_sig_list]
+    mov     rax, [rel g_bs]
+    call    [rax + BS_ALLOCATE_POOL]
+    test    rax, rax
+    js      .close_alloc_err
+
+    mov     rdi, [rel g_sig_list]
+
+    ; EFI_TIME: 2026-01-01 00:00:00 UTC
+    mov     word [rdi + 0], 2026
+    mov     byte [rdi + 2], 1
+    mov     byte [rdi + 3], 1
+    mov     dword [rdi + 4], 0          ; hour, minute, second, pad1
+    mov     dword [rdi + 8], 0          ; nanosecond
+    mov     word [rdi + 12], 0          ; timezone
+    mov     word [rdi + 14], 0          ; daylight, pad2
+
+    ; WIN_CERTIFICATE_UEFI_GUID with an empty CertData: in Setup Mode the
+    ; PKCS#7 body is not verified, so dwLength is just the 24-byte header.
+    mov     dword [rdi + 16], 24        ; dwLength
+    mov     word [rdi + 20], 0x0200     ; wRevision
+    mov     word [rdi + 22], 0x0EF1     ; WIN_CERT_TYPE_EFI_GUID
+    mov     rax, [rel guid_pkcs7]
+    mov     [rdi + 24], rax
+    mov     rax, [rel guid_pkcs7 + 8]
+    mov     [rdi + 32], rax
+
+    ; Payload (starts after EFI_VARIABLE_AUTHENTICATION_2):
+    ; EFI_SIGNATURE_LIST (X509) + EFI_SIGNATURE_DATA owner + DER cert
+    lea     rsi, [rdi + 40]
+    mov     rax, [rel guid_x509]
+    mov     [rsi], rax
+    mov     rax, [rel guid_x509 + 8]
+    mov     [rsi + 8], rax
+    mov     [rsi + 16], r13d            ; SignatureListSize
+    mov     dword [rsi + 20], 0         ; SignatureHeaderSize
+    mov     eax, r12d
+    add     eax, 16
+    mov     [rsi + 24], eax             ; SignatureSize = owner + cert
+    mov     rax, [rel guid_owner]
+    mov     [rsi + 28], rax
+    mov     rax, [rel guid_owner + 8]
+    mov     [rsi + 36], rax
+
+    mov     rcx, rbx
+    lea     rdx, [rsi + 44]
+    mov     r8, r12
+    call    file_read
+    test    rax, rax
+    js      .close_read_err
+
+    mov     rcx, rbx
+    call    [rbx + FILE_CLOSE]
+
+    lea     rcx, [rel u_db]
+    lea     rdx, [rel guid_image_db]
+    mov     r8d, EFI_VAR_NV_BS_RT_AT
+    mov     r9, r14
+    mov     rax, [rel g_sig_list]
+    mov     [rsp + 0x20], rax
+    mov     rax, [rel g_rt]
+    call    [rax + RT_SET_VARIABLE]
+    test    rax, rax
+    js      .db_err
+
+.pk:
+    ; PK must carry a signature made by the new platform key. Use the blob
+    ; the media ships (signed at build time) when present, and fall back to
+    ; the unsigned header for firmware that accepts setup-mode enrollment.
+    lea     rcx, [rel p_sb_pk]
+    call    open_file
+    test    rax, rax
+    jz      .pk_embedded
+    mov     rbx, rax
+    mov     rcx, rbx
+    call    file_size
+    cmp     rax, 64
+    jb      .pk_blob_bad
+    cmp     rax, 0x8000
+    ja      .pk_blob_bad
+    mov     r12, rax
+    mov     ecx, EFI_LOADER_DATA
+    mov     rdx, r12
+    lea     r8, [rel g_pk_buf]
+    mov     rax, [rel g_bs]
+    call    [rax + BS_ALLOCATE_POOL]
+    test    rax, rax
+    js      .pk_blob_bad
+    mov     rcx, rbx
+    mov     rdx, [rel g_pk_buf]
+    mov     r8, r12
+    call    file_read
+    mov     r13, rax
+    mov     rcx, rbx
+    call    [rbx + FILE_CLOSE]
+    test    r13, r13
+    js      .err_pk_read
+    mov     r9, r12
+    mov     rax, [rel g_pk_buf]
+    jmp     .pk_write
+.pk_blob_bad:
+    mov     rcx, rbx
+    call    [rbx + FILE_CLOSE]
+.pk_embedded:
+    ; A db-only payload (no SBPK.BIN) cannot sign PK, and writing the db list
+    ; as PK would be rejected. Leave Setup Mode alone and say so.
+    cmp     byte [rel g_sb_db_only], 0
+    jne     .pk_skipped
+    mov     r9, r14
+    mov     rax, [rel g_sig_list]
+.pk_write:
+    mov     [rsp + 0x20], rax
+    lea     rcx, [rel u_pk]
+    lea     rdx, [rel guid_global]
+    mov     r8d, EFI_VAR_NV_BS_RT_AT
+    mov     rax, [rel g_rt]
+    call    [rax + RT_SET_VARIABLE]
+    test    rax, rax
+    js      .pk_err
+
+    ; Best effort: some firmware defaults this to 0 and never enforces.
+    lea     rcx, [rel u_sbenable]
+    lea     rdx, [rel guid_sb_enable]
+    mov     r8d, EFI_VAR_NV_BS_RT
+    mov     r9d, 1
+    lea     rax, [rel g_one]
+    mov     [rsp + 0x20], rax
+    mov     rax, [rel g_rt]
+    call    [rax + RT_SET_VARIABLE]
+
+    xor     eax, eax
+    jmp     .out
+.pk_skipped:
+    PRINT   s_sb_db_only
+    xor     eax, eax
+    jmp     .out
+.err_cert:
+    PRINT   s_sb_e_cert
+    jmp     .err
+.close_cert_err:
+    mov     rcx, rbx
+    call    [rbx + FILE_CLOSE]
+    PRINT   s_sb_e_cert
+    jmp     .err
+.close_alloc_err:
+    mov     rcx, rbx
+    call    [rbx + FILE_CLOSE]
+    PRINT   s_sb_e_alloc
+    jmp     .err
+.close_read_err:
+    mov     rcx, rbx
+    call    [rbx + FILE_CLOSE]
+    PRINT   s_sb_e_read
+    jmp     .err
+.err_pk_read:
+    PRINT   s_sb_e_read
+    jmp     .err
+.err_db_blob_read:
+    PRINT   s_sb_e_read
+    jmp     .err
+.pk_err:
+    mov     r12, rax
+    PRINT   s_sb_pk
+    mov     rcx, r12
+    call    print_hex
+    PRINT   s_crlf
+    jmp     .err
+.db_err:
+    mov     r12, rax
+    PRINT   s_sb_db
+    mov     rcx, r12
+    call    print_hex
+    PRINT   s_crlf
+.err:
+    mov     eax, 1
+.out:
+    add     rsp, 0x28
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbx
+    ret
+
+
+; ----------------------------------------------------------------------------
 ; File helpers (EFI_FILE_PROTOCOL)
 ; ----------------------------------------------------------------------------
 ; open_file(rcx = UCS-2 path) -> rax = EFI_FILE* or 0
@@ -1561,12 +1968,42 @@ guid_acpi10:        dd 0xEB9D2D30
                     dw 0x2D88, 0x11D3
                     db 0x9A, 0x16, 0x00, 0x90, 0x27, 0x3F, 0xC1, 0x4D
 
+; UEFI 2.x secure boot variables
+guid_global:        dd 0x8BE4DF61
+                    dw 0x93CA, 0x11D2
+                    db 0xAA, 0x0D, 0x00, 0xE0, 0x98, 0x03, 0x2B, 0x8C
+guid_image_db:      dd 0xD719B2CB
+                    dw 0x3D3A, 0x4596
+                    db 0xA3, 0xBC, 0xDA, 0xD0, 0x0E, 0x67, 0x65, 0x6F
+guid_sb_enable:     dd 0xF0A30BC7
+                    dw 0xAF08, 0x4556
+                    db 0x99, 0xC4, 0x00, 0x10, 0x09, 0xC9, 0x3A, 0x44
+guid_x509:          dd 0xA5C059A1
+                    dw 0x94E4, 0x4AA7
+                    db 0x87, 0xB5, 0xAB, 0x15, 0x5C, 0x2B, 0xF0, 0x72
+guid_owner:         dd 0x8F1E2D3C
+                    dw 0x4B5A, 0x6978
+                    db 0x8A, 0x9B, 0x0C, 0x1D, 0x2E, 0x3F, 0x4A, 0x5B
+guid_pkcs7:         dd 0x4AAFD29D
+                    dw 0x68DF, 0x49EE
+                    db 0x8A, 0xA9, 0x34, 0x7D, 0x37, 0x56, 0x65, 0xA7
+
 hexdigits:          db '0123456789ABCDEF'
 
 p_kernel:           dw __utf16__('\LLM\KERNEL.ELF'), 0
 p_cmdline:          dw __utf16__('\LLM\CMDLINE.TXT'), 0
 p_model:            dw __utf16__('\LLM\MODEL.000'), 0      ; digits patched
 p_self:             dw __utf16__('\EFI\BOOT\BOOTX64.EFI'), 0
+p_sb_cert:          dw __utf16__('\LLM\SB.CER'), 0
+p_sb_enroll:        dw __utf16__('\LLM\SBENROLL'), 0
+p_sb_pk:            dw __utf16__('\LLM\SBPK.BIN'), 0
+p_sb_db:            dw __utf16__('\LLM\SBD.BIN'), 0
+
+u_secureboot:       dw __utf16__('SecureBoot'), 0
+u_setupmode:        dw __utf16__('SetupMode'), 0
+u_sbenable:         dw __utf16__('SecureBootEnable'), 0
+u_pk:               dw __utf16__('PK'), 0
+u_db:               dw __utf16__('db'), 0
 
 s_banner:           dw __utf16__(`\r\nasm-llm UEFI loader (BOOTX64.EFI) - 64-bit model handoff\r\n`), 0
 s_rsdp:             dw __utf16__('ACPI RSDP        : '), 0
@@ -1607,6 +2044,18 @@ s_crlf:             dw __utf16__(`\r\n`), 0
 s_err:              dw __utf16__(`\r\n[loader] FATAL: `), 0
 s_status:           dw __utf16__(' status='), 0
 s_w_tramp:          dw __utf16__(`warning          : SMP trampoline page 0x8000 not reservable\r\n`), 0
+s_sb_on:            dw __utf16__(`Secure Boot     : on\r\n`), 0
+s_sb_off:           dw __utf16__(`Secure Boot     : off\r\n`), 0
+s_sb_off_setup:     dw __utf16__(`Secure Boot     : off (setup mode)\r\n`), 0
+s_sb_unknown:       dw __utf16__(`Secure Boot     : unknown (GetVariable failed)\r\n`), 0
+s_sb_enrolled:      dw __utf16__(`Secure Boot     : project certificate enrolled; reboot to enforce\r\n`), 0
+s_sb_e_cert:        dw __utf16__(`Secure Boot     : SB.CER missing or too large\r\n`), 0
+s_sb_e_alloc:       dw __utf16__(`Secure Boot     : cannot allocate the signature list\r\n`), 0
+s_sb_e_read:        dw __utf16__(`Secure Boot     : reading SB.CER failed\r\n`), 0
+s_sb_pk:            dw __utf16__(`Secure Boot     : PK write rejected, status=`), 0
+s_sb_db:            dw __utf16__(`Secure Boot     : db write rejected, status=`), 0
+s_sb_need_setup:    dw __utf16__(`Secure Boot     : SBENROLL ignored; clear Platform Key for setup mode\r\n`), 0
+s_sb_db_only:       dw __utf16__(`Secure Boot     : db installed; no SBPK.BIN, so Secure Boot stays off\r\n`), 0
 
 s_e_loaded_image:   dw __utf16__('LoadedImage protocol unavailable'), 0
 s_e_sfs:            dw __utf16__('boot volume has no SimpleFileSystem'), 0
@@ -1679,6 +2128,14 @@ g_desc_size:        dq 0
 g_desc_ver:         dq 0
 g_has_cmdline:      dd 0
 g_progress:         dd 0
+g_rt:               dq 0
+g_sig_list:         dq 0
+g_var_size:         dq 0
+g_var_buf:          dq 0
+g_pk_buf:           dq 0
+g_var_attrs:        dd 0
+g_sb_db_only:       db 0
+g_one:              dd 1
 g_chunk_handle:     times MAX_CHUNKS dq 0
 g_chunk_size:       times MAX_CHUNKS dq 0
 align 16
