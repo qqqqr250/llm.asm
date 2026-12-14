@@ -53,7 +53,10 @@ class QMP:
 PROMPT = b'asm-llm> '
 BS = b'\x08 \x08'
 UP, DOWN = b'\x1b[A', b'\x1b[B'
-COMMANDS = '/bench /clear /clock /ctx /greedy /halt /help /max /more /new /nothink /quit /reboot /reset /seed /stats /status /system /temp /think /tokens /top_k /top_p /turbo'.split()
+COMMANDS = ('/apt /bench /clear /clock /cryptotest /ctx /disks /fetch /greedy '
+            '/halt /help /install /max /more /new /nothink /quit /reboot '
+            '/reset /seed /stats /status /system /temp /think /tokens '
+            '/top_k /top_p /turbo').split()
 
 
 def main():
