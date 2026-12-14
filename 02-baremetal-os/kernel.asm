@@ -3673,13 +3673,18 @@ msg_fetch_usage: db "Usage: /fetch http[s]://host[:port]/path", 10, 0
 ; A zero address terminates the table.
 align 8
 completion_commands:
+    dq cmd_apt, 4
     dq cmd_bench, 6
     dq cmd_clear, 6
     dq cmd_clock, 6
+    dq cmd_cryptotest, 12
     dq cmd_ctx, 4
+    dq cmd_disks, 6
+    dq cmd_fetch, 6
     dq cmd_greedy, 7
     dq cmd_halt, 5
     dq cmd_help, 5
+    dq cmd_install, 8
     dq cmd_max, 4
     dq cmd_more, 5
     dq cmd_new, 4
