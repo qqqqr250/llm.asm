@@ -470,8 +470,8 @@ jobs:
         if: matrix.size == '0.6b' && matrix.quant == 'q8_0'
         run: |
           # Throwaway Secure Boot key: the project private key is not in CI, but
-          # this still covers signing the GRUB EFI loader and splicing the
-          # patched El Torito image back into the hybrid ISO.
+          # this still covers signing the GRUB EFI loader through the xorriso
+          # wrapper before grub-mkrescue packs the hybrid ISO.
           openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj "/CN=asm-llm-ci" \
             -keyout build/ci-sb.key.pem -out build/ci-sb.crt.pem 2>/dev/null
           SECUREBOOT_KEY=build/ci-sb.key.pem SECUREBOOT_CRT=build/ci-sb.crt.pem \

@@ -286,15 +286,17 @@ value, exactly like Microsoft-signed binaries.
 
 The hybrid ISO (`make os-iso`) boots through GRUB, not through this loader, so
 `scripts/mkiso.sh` signs GRUB's own `BOOTX64.EFI` when the key is present. GRUB's
-UEFI binary is generated in-process by `grub-mkrescue` inside the El Torito image
-(`efi.img`), so the script extracts that image, signs the loader in it with
-`mtools`, and splices it back with `xorriso -boot_image any replay` (which
-re-emits the El Torito catalog, the MBR/GPT system area and the BIOS boot info
-table that a plain file replacement would drop). The script then re-extracts the
-loader from the finished ISO and checks it with `sign_efi.py verify`. Such an ISO
-boots with Secure Boot on a machine whose `db` already trusts the certificate —
-the same enrollment as for the installer image — and BIOS boots are unaffected.
-Without the key the ISO is built unsigned, exactly as before.
+UEFI binary is generated in-process by `grub-mkrescue`, so the script signs it
+through `grub-mkrescue --xorriso=...`: the wrapper signs the loader in
+`grub-mkrescue`'s temporary tree — inside the El Torito FAT image the firmware
+executes, and in the ISO9660 copy used by transposed media — and then hands over
+to the real `xorriso`. The ISO layout, the El Torito catalog, the MBR/GPT/APM
+system area and the BIOS boot info table are therefore untouched. After the
+build, the script re-extracts the loader from the finished ISO and checks it with
+`sign_efi.py verify`. Such an ISO boots with Secure Boot on a machine whose `db`
+already trusts the certificate — the same enrollment as for the installer image
+— and BIOS boots are unaffected. Without the key the ISO is built unsigned,
+exactly as before.
 
 ### Package index contract
 

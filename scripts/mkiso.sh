@@ -9,8 +9,8 @@
 #
 # Secure Boot: with 02-baremetal-os/secureboot/db.key.pem ($SECUREBOOT_KEY)
 # present, the GRUB EFI loader is Authenticode-signed, so the ISO boots on a
-# machine whose db trusts the project certificate. Path A signs after
-# grub-mkrescue, by splicing the patched El Torito image back into the ISO.
+# machine whose db trusts the project certificate. Path A signs through the
+# grub-mkrescue --xorriso hook, before the ISO is written.
 # ============================================================================
 set -euo pipefail
 
@@ -40,76 +40,64 @@ sign_efi_binary() {
     "$PY" "$SIGN_EFI" sign "$1" --key "$SB_KEY" --cert "$SB_CRT"
 }
 
-# grub-mkrescue generates the GRUB EFI loader in-process, then packs it into the
-# El Torito EFI image (`efi.img`, what the firmware executes) and into the
-# ISO9660 tree (so the ISO content can be copied onto a FAT stick). Signing
-# therefore has to happen afterwards: extract `efi.img`, Authenticode-sign the
-# loader with mtools, and rewrite the ISO with the patched image. `-boot_image
-# any replay` re-emits the boot equipment (El Torito catalog, MBR/GPT system
-# area, BIOS boot info table) that a plain `-map` pass would drop.
-patch_uefi_image() {
-    local in_iso="$1" out_iso="$2"
-    local efi_img="$WORK_DIR/efi.img" check_img="$WORK_DIR/efi.check.img"
-    local loader="$WORK_DIR/bootx64.efi" dup="$WORK_DIR/bootx64-iso.efi"
-    local patched="$OUT_DIR/.$(basename "$out_iso").patched"
-    local efi_path="" extra=() p
-
-    for p in /efi.img /boot/grub/efi.img; do
-        if xorriso -osirrox on -overwrite on -indev "$in_iso" \
-                -extract "$p" "$efi_img" >/dev/null 2>&1 && [[ -s "$efi_img" ]]; then
-            efi_path="$p"
-            break
-        fi
-    done
-    if [[ -z "$efi_path" ]]; then
-        if xorriso -indev "$in_iso" -report_el_torito plain 2>/dev/null | grep -qi 'UEFI'; then
-            echo "error: $in_iso has a UEFI El Torito entry but no efi.img file to sign" >&2
-            exit 1
-        fi
-        echo "[mkiso] no El Torito EFI image (BIOS-only GRUB build); nothing to sign"
-        mv -f "$in_iso" "$out_iso"
-        return 0
+# grub-mkrescue builds the GRUB EFI loader in-process (not by exec'ing
+# grub-mkimage), so it cannot be signed on the way in. It then calls xorriso, and
+# `grub-mkrescue --xorriso=FILE` lets us insert a step there: the wrapper signs
+# the loader inside grub-mkrescue's temporary tree -- both in `efi.img` (the FAT
+# image the firmware actually executes) and in the ISO9660 copy -- before xorriso
+# packs the ISO. Nothing is rewritten afterwards, so the El Torito catalog, the
+# MBR/GPT/APM system area and the BIOS boot info table stay exactly as grub
+# produced them. Path B signs the standalone GRUB binary directly.
+write_xorriso_wrapper() {
+    cat > "$1" <<'EOS'
+#!/usr/bin/env bash
+# grub-mkrescue hook: sign the GRUB EFI loader after grub-mkrescue has built it
+# and before xorriso writes the ISO. Help probes carry no tree, so they pass
+# straight through to the real xorriso.
+set -euo pipefail
+real="${REAL_XORRISO:?}"
+src=""
+# grub-mkrescue passes its own tree and the user tree as positional source
+# directories; only its tree holds the El Torito efi.img. Find that one.
+for arg in "$@"; do
+    if [[ -d "$arg" && -f "$arg/efi.img" ]]; then
+        src="$arg"
+        break
     fi
+done
+if [[ -z "$src" ]]; then
+    exec "$real" "$@"
+fi
 
-    chmod u+w "$efi_img"   # xorriso -extract restores the ISO's read-only mode
+work="$(mktemp -d)"
+trap 'rm -rf "$work"' EXIT
+chmod u+w "$src/efi.img"
+mcopy -n -i "$src/efi.img" ::/EFI/BOOT/BOOTX64.EFI "$work/bootx64.efi"
+"$PY" "$SIGN_EFI" sign "$work/bootx64.efi" --key "$SB_KEY" --cert "$SB_CRT"
+mcopy -o -i "$src/efi.img" "$work/bootx64.efi" ::/EFI/BOOT/BOOTX64.EFI
+# the same loader also sits on the ISO filesystem, for transposed media
+if [[ -f "$src/efi/boot/bootx64.efi" ]]; then
+    cp -f "$work/bootx64.efi" "$src/efi/boot/bootx64.efi"
+fi
+exec "$real" "$@"
+EOS
+    chmod +x "$1"
+}
 
-    if ! have_sb_key; then
-        echo "[mkiso] note: no Secure Boot key at $SB_KEY; the GRUB loader stays unsigned" >&2
-        mv -f "$in_iso" "$out_iso"
-        return 0
-    fi
+# Re-read the finished ISO and prove the loader the firmware will execute is
+# signed: the EL Torito EFI entry must exist and the binary inside it must pass
+# the same Authenticode check the firmware does.
+verify_iso_loader() {
+    local iso="$1" img="$WORK_DIR/iso-efi.img" bin="$WORK_DIR/iso-bootx64.efi"
 
-    mcopy -n -i "$efi_img" ::/EFI/BOOT/BOOTX64.EFI "$loader"
-    sign_efi_binary "$loader"
-    mcopy -o -i "$efi_img" "$loader" ::/EFI/BOOT/BOOTX64.EFI
-
-    # the same loader also sits on the ISO filesystem, for transposed media
-    for p in /efi/boot/bootx64.efi /EFI/BOOT/BOOTX64.EFI; do
-        if xorriso -osirrox on -overwrite on -indev "$in_iso" \
-                -extract "$p" "$dup" >/dev/null 2>&1 && [[ -s "$dup" ]]; then
-            cp -f "$loader" "$dup"
-            extra=(-map "$dup" "$p")
-            break
-        fi
-    done
-
-    xorriso -indev "$in_iso" -outdev "$patched" \
-        -map "$efi_img" "$efi_path" \
-        ${extra[@]+"${extra[@]}"} \
-        -boot_image any replay
-    mv -f "$patched" "$out_iso"
-
-    if ! xorriso -indev "$out_iso" -report_el_torito plain 2>/dev/null | grep -qi 'UEFI'; then
-        echo "error: $out_iso lost its UEFI El Torito entry" >&2
+    if ! xorriso -indev "$iso" -report_el_torito plain 2>/dev/null | grep -qi 'UEFI'; then
+        echo "error: $iso has no UEFI El Torito entry" >&2
         exit 1
     fi
-
-    # prove the signature really landed in the El Torito image we ship
-    xorriso -osirrox on -overwrite on -indev "$out_iso" \
-        -extract "$efi_path" "$check_img" >/dev/null
-    mcopy -n -i "$check_img" ::/EFI/BOOT/BOOTX64.EFI "$WORK_DIR/bootx64.check.efi"
-    "$PY" "$SIGN_EFI" verify "$WORK_DIR/bootx64.check.efi" --cert "$SB_CRT"
-    echo "[mkiso] EFI loader inside $efi_path verified as signed"
+    xorriso -osirrox on -overwrite on -indev "$iso" -extract /efi.img "$img" >/dev/null
+    mcopy -n -i "$img" ::/EFI/BOOT/BOOTX64.EFI "$bin"
+    "$PY" "$SIGN_EFI" verify "$bin" --cert "$SB_CRT"
+    echo "[mkiso] GRUB EFI loader in $iso verified as signed"
 }
 
 if [[ ! -f "$KERNEL_ELF" ]]; then
@@ -175,9 +163,16 @@ if [[ -d /usr/lib/grub/i386-pc ]] && command -v grub-mkrescue >/dev/null 2>&1; t
     cp --reflink=auto "$MODEL_BIN" "$ISO_ROOT/boot/model.asmbin" 2>/dev/null \
         || cp "$MODEL_BIN" "$ISO_ROOT/boot/model.asmbin"
     [[ -z "$MODEL2" ]] || cp --reflink=auto "$MODEL2" "$ISO_ROOT/boot/model2.asmbin"
-    grub-mkrescue -o "$OUT_DIR/.$(basename "$OUT_ISO").base.iso" "$ISO_ROOT"
-    patch_uefi_image "$OUT_DIR/.$(basename "$OUT_ISO").base.iso" "$OUT_ISO"
-    rm -f "$OUT_DIR/.$(basename "$OUT_ISO").base.iso"
+    if have_sb_key; then
+        write_xorriso_wrapper "$WORK_DIR/xorriso-sign.sh"
+        PY="$PY" SIGN_EFI="$SIGN_EFI" SB_KEY="$SB_KEY" SB_CRT="$SB_CRT" \
+            REAL_XORRISO="$(command -v xorriso)" \
+            grub-mkrescue --xorriso="$WORK_DIR/xorriso-sign.sh" -o "$OUT_ISO" "$ISO_ROOT"
+        verify_iso_loader "$OUT_ISO"
+    else
+        echo "[mkiso] note: no Secure Boot key at $SB_KEY; GRUB's EFI loader stays unsigned" >&2
+        grub-mkrescue -o "$OUT_ISO" "$ISO_ROOT"
+    fi
     ls -lh "$OUT_ISO"
     exit 0
 fi
