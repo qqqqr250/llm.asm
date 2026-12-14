@@ -21,7 +21,7 @@
 ;  4 the bytes sit in the FB stand-in at the carved FB offset
 ;  5 300 back-to-back submits: ring depth <= 32, every slot intact
 ;  6 one MEM_OP per channel, PDB = our PD4, before any new-table access
-;  7 AVX + F16C enabled (vcvtph2ps runs)
+;  7 AVX2 + FMA + F16C enabled
 ;  8 eh_gpu_init: local memory and SET_OBJECTs as nvrm.asm steps 13-15
 ;  9 lost copy-engine work: the wait runs out, eh_guard returns -1, fault 1
 ; Build: make ehsim (QEMU: tests/bmb_qemu.py build/ehsim/boot.iso LOG --edu).
@@ -93,6 +93,14 @@ watchdog:
     xor edx,edx
     xor ecx,ecx
     boot_call BS_SET_WATCHDOG_TIMER
+    ; Model a firmware implementation using all six volatile XMM registers.
+    pxor xmm0,xmm0
+    pxor xmm1,xmm1
+    pxor xmm2,xmm2
+    pxor xmm3,xmm3
+    pxor xmm4,xmm4
+    pxor xmm5,xmm5
+    inc dword [wd_calls]
     ret
 
 %include "drivers/nvidia_ga10x/r610_structs.inc"
@@ -125,12 +133,45 @@ entry:
     mov edi,0x45480001
     call watchdog
     mov dword [eh_wd_code],0x45480002
+    call eh_cpu_avx
+    test eax,eax
+    jnz .cpu_ok
+    say k_cpu_missing
+    jmp .end
+.cpu_ok:
     call find_edu
     test eax,eax
     jz .end
     call sim_setup
     test eax,eax
     jz .end
+    mov dword [wd_calls],0
+    pcmpeqd xmm0,xmm0
+    movdqa xmm1,xmm0
+    movdqa xmm2,xmm0
+    movdqa xmm3,xmm0
+    movdqa xmm4,xmm0
+    movdqa xmm5,xmm0
+    call eh_wd_kick
+    mov rax,-1
+    call eh_wd_due
+    mov qword [eh_wd_last],0
+    cmp dword [wd_calls],2
+    jne .wd_failed
+    pand xmm0,xmm1
+    pand xmm0,xmm2
+    pand xmm0,xmm3
+    pand xmm0,xmm4
+    pand xmm0,xmm5
+    pcmpeqd xmm1,xmm1
+    pcmpeqb xmm0,xmm1
+    pmovmskb eax,xmm0
+    cmp eax,0xffff
+    je .wd_ok
+.wd_failed:
+    say k_wd_fail
+    jmp .end
+.wd_ok:
     xor edi,edi
     mov esi,EFI_BOOT_SERVICES_DATA
     mov edx,(UP_BYTES + 0xfff) >> 12
@@ -292,11 +333,12 @@ entry:
     mov edx,ebx
     call verdict
 
-    ; 7 AVX + F16C
-    call eh_cpu_avx
-    mov ebx,eax
-    test eax,eax
-    jz .c7
+    ; 7 Exercise the instructions after the entry check.
+    mov ebx,1
+    vpxor ymm0,ymm0,ymm0
+    vpaddd ymm0,ymm0,ymm0
+    vfmadd132ps ymm0,ymm0,ymm0
+    vzeroupper
     mov dword [half4],0x3c003c00        ; 1.0h x 2
     vcvtph2ps xmm0,[half4]
     vmovd eax,xmm0
@@ -583,6 +625,7 @@ align 4096, db 0
 data_page:
     dq PREFERRED_BASE+entry-image
 SIMGPU_DATA
+k_wd_fail: db 'FAIL watchdog XMM preservation',13,10,0
 k_banner: db 'eh_sim: GB20x engine HAL in QEMU (SIM, edu device, no GPU)',13,10,0
 k_pass: db 'PASS ',0
 k_fail: db 'FAIL ',0
@@ -592,7 +635,8 @@ k_c3: db '3 upload 40 MB + 4093 B via 16 MB stage, read back, equal',0
 k_c4: db '4 bytes at FB offset 64 MB of the FB stand-in',0
 k_c5: db '5 300 back-to-back submits: ring <= 32 deep, slots intact',0
 k_c6: db '6 one MEM_OP TLB invalidate per channel (our PD4) before new-table use; walks clean',0
-k_c7: db '7 AVX + F16C on (vcvtph2ps)',0
+k_cpu_missing: db 'EHSIM: unsupported engine CPU',13,10,0
+k_c7: db '7 AVX2 + FMA + F16C on',0
 k_c8g: db '8 eh_gpu_init: 32 MB VRAM local memory, compute + copy SET_OBJECT, semaphores',0
 k_c8: db '9 lost copy work: wait runs out, eh_guard -1, fault 1',0
 k_depth: db 'max ring depth seen: ',0
@@ -612,6 +656,7 @@ sys_table: resq 1
 con_out: resq 1
 bs: resq 1
 SIMGPU_BSS
+wd_calls: resd 1
 cases: resd 1
 passed: resd 1
 src_buf: resq 1

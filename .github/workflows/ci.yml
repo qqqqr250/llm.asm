@@ -25,12 +25,23 @@ jobs:
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@v7
-      - name: Install AArch64 binutils and user-mode emulator
+      - name: Install AArch64 binutils, Clang, LLD and user-mode emulator
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends binutils-aarch64-linux-gnu qemu-user python3-numpy
+          sudo apt-get install -y --no-install-recommends binutils-aarch64-linux-gnu clang lld qemu-user python3-numpy
       - name: Check the baseline kernels against NumPy
         run: make -C shared/arm64 test
+      - name: Check ARM64 kernels and Phase 1 with Clang and LLD
+        run: |
+          flags=(--target=aarch64-linux-gnu -march=armv8-a -nostdlib -static -fuse-ld=lld -Wl,-z,noexecstack -x assembler)
+          out=shared/arm64/build
+          clang "${flags[@]}" shared/arm64/{test_math,math,matmul}.S -o "$out/test_math_clang"
+          python3 scripts/test_math.py qemu-aarch64 -cpu cortex-a72 "$out/test_math_clang"
+          python3 shared/arm64/test_edges.py qemu-aarch64 -cpu cortex-a72 "$out/test_math_clang"
+          phase1=01-qwen3-inference/arm64
+          clang "${flags[@]}" -I"$phase1" "$phase1"/{main,transformer,attention,syscalls}.S \
+            shared/arm64/{math,matmul}.S -o "$out/asm-llm-clang"
+          python3 "$phase1/test_parity.py" --smoke qemu-aarch64 -cpu cortex-a72 "$out/asm-llm-clang"
 
   arm64-inference:
     name: Phase 1 ARMv8-A token parity (Cortex-A72, QEMU)
@@ -48,6 +59,19 @@ jobs:
           python3 scripts/test_export.py --work build/export-test --engine build/asm-llm
       - name: Compare token IDs and check input bounds
         run: make -C 01-qwen3-inference/arm64 test
+
+  arm64-baremetal:
+    name: Phase 2 ARMv8-A bare-metal token parity (Cortex-A72, QEMU)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install AArch64 binutils and system and user emulators
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends binutils-aarch64-linux-gnu qemu-system-arm qemu-user python3-numpy
+      - name: Compare one and two vCPUs with Phase 1 and check boot bounds
+        run: make -C 02-baremetal-os/arm64 test
 
   engine:
     name: 00-engine (Linux x86-64)
@@ -71,6 +95,8 @@ jobs:
         run: make -C 00-engine/kernels/sm86/qwen35-moe test-emu
       - name: Check SM120 decode verification scripts
         run: make -C 00-engine/kernels/sm86/qwen35-moe test-decode-checks
+      - name: Test SM120 PDL QMD v5 baker and relink boundary safety
+        run: make -C 00-engine/kernels/sm86/qwen35-moe test-pdl
       - name: Test SM120 prefill references (Chunkwise WY DeltaNet + MoE HMMA simulator)
         run: make -C 00-engine/kernels/sm86/qwen35-moe test-prefill-ref
       - name: Test Safetensors shard merge
@@ -96,11 +122,12 @@ jobs:
       - name: Build and binary-audit GB202 BM-B M1 UEFI images (S2-S8)
         working-directory: 00-engine/baremetal
         run: make bmb-audit-all
-      - name: Build M3 dense SM120 blob and run GB202 engine HAL QEMU/OVMF test (ehsim)
+      - name: Build and binary-audit the S9 M3 engine EFI
         working-directory: 00-engine/baremetal
-        run: |
-          make m3blob
-          make ehsim-test
+        run: make m3hw-audit
+      - name: Run GB202 engine HAL QEMU/OVMF test (ehsim)
+        working-directory: 00-engine/baremetal
+        run: make ehsim-test
 
   bmb-sim:
     name: GB202 BM-B M1 QEMU/OVMF sim suite
