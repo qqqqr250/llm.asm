@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """
-make_synth_hf.py -- fabricate a Hugging Face style Qwen3 checkpoint directory
-with random weights, for testing scripts/export_weights.py without real weights:
+make_synth_hf.py -- fabricate a Hugging Face style Qwen3 or LFM3 checkpoint
+directory with random weights, for testing scripts/export_weights.py without
+real weights:
 
   config.json              Qwen3ForCausalLM fields as in the real 0.6B/1.7B/4B configs
   tokenizer.json           byte-level BPE (GPT-2 byte map, merges trained on a small
@@ -18,6 +19,11 @@ Usage:
 
 Shapes: tiny/hd128/q4test/s4 are small (seconds); q17 and q4 are full Qwen3-1.7B / Qwen3-4B
 sizes (4 / 8 GB of BF16 written in streaming fashion; the 4B export is > 4 GiB).
+
+--arch lfm3 fabricates an LFM3 checkpoint instead (config.json with per-layer
+`layer_types`, sandwich norms and per-type RoPE; gated short-conv and
+sliding-window attention tensors), with its own --shape list: lfm3tiny for
+tests and lfm3-1.7b for the real geometry (3.4 GB of BF16).
 """
 
 import argparse
@@ -33,6 +39,7 @@ VOCAB_SIZE = 151936
 TOK_ENDOFTEXT = 151643
 TOK_IM_END = 151645
 FIXED_IDS = {"\n\n": 271, "user": 872, "assistant": 77091}
+
 SPECIALS = [
     "<|endoftext|>", "<|im_start|>", "<|im_end|>", "<|object_ref_start|>",
     "<|object_ref_end|>", "<|box_start|>", "<|box_end|>", "<|quad_start|>",
@@ -42,6 +49,17 @@ SPECIALS = [
     "<|repo_name|>", "<|file_sep|>", "<tool_response>", "</tool_response>",
     "<think>", "</think>",
 ]  # ids 151643 .. 151668; 151669 .. 151935 stay empty, like Qwen3
+
+# LFM3 (-1.7B) vocabulary: sparse ids, with the special tokens at 124893..124902.
+LFM3_VOCAB_SIZE = 128000
+LFM3_SPECIAL_BASE = 124893
+LFM3_SPECIALS = ["<|pad|>", "<|startoftext|>", "<|endoftext|>", "<|fim_pre|>", "<|fim_mid|>",
+                 "<|fim_suf|>", "<|im_start|>", "<|im_end|>", "<think>", "</think>"]
+# The LFM3-1.7B layer-type pattern: 13 short-conv, 6 full-attention, 5 sliding-attention layers.
+LFM3_LAYER_PATTERN = ["conv", "conv", "full_attention", "conv", "sliding_attention", "conv",
+                      "full_attention", "conv", "sliding_attention", "conv", "full_attention", "conv",
+                      "sliding_attention", "conv", "full_attention", "conv", "sliding_attention", "conv",
+                      "full_attention", "conv", "sliding_attention", "conv", "full_attention", "conv"]
 
 CORPUS = """
 The quick brown fox jumps over the lazy dog. A user asks a question and the
@@ -147,6 +165,16 @@ SHAPES = {
     "q4": dict(dim=2560, hidden=9728, layers=36, heads=32, kv_heads=8, head_dim=128),
 }
 
+SHAPES_LFM3 = {
+    # The LFM3-1.7B layer-type pattern at a size whose parity tests run in seconds.
+    "lfm3tiny": dict(dim=64, hidden=96, layers=8, heads=4, kv_heads=2, head_dim=32, conv_k=3, window=4,
+                     layer_types=["conv", "conv", "full_attention", "conv",
+                                  "sliding_attention", "conv", "full_attention", "conv"]),
+    # The real 1.7B geometry (BF16: 3.4 GB) for full-size export checks.
+    "lfm3-1.7b": dict(dim=2048, hidden=7680, layers=24, heads=16, kv_heads=4, head_dim=128, conv_k=7,
+                      window=256, layer_types=LFM3_LAYER_PATTERN),
+}
+
 
 def gpt2_unicode():
     bs = bytes_to_unicode()           # bs[i] = byte of base token i
@@ -163,7 +191,7 @@ def gpt2_unicode():
     return bs, b2u
 
 
-def make_tokenizer(merge_style="string"):
+def make_tokenizer(merge_style="string", specials=SPECIALS, special_base=TOK_ENDOFTEXT):
     bs, b2u = gpt2_unicode()
     u = lambda raw: "".join(b2u[x] for x in raw)
     vocab = {}
@@ -194,7 +222,7 @@ def make_tokenizer(merge_style="string"):
         m = [u(a), u(b)] if merge_style == "list" else f"{u(a)} {u(b)}"
         if m not in out_merges:
             out_merges.append(m)
-    added = [dict(id=TOK_ENDOFTEXT + k, content=s, special=True) for k, s in enumerate(SPECIALS)]
+    added = [dict(id=special_base + k, content=s, special=True) for k, s in enumerate(specials)]
     return dict(version="1.0", added_tokens=added,
                 model=dict(type="BPE", vocab=vocab, merges=out_merges))
 
@@ -234,7 +262,7 @@ def tensor_chunks(name, shape, dtype, seed, untied=False, rows_per=8192):
     its own random matrix (as in Qwen3-8B)."""
     src = "model.embed_tokens.weight" if name == "lm_head.weight" and not untied else name
     M = shape[0]
-    K = shape[1] if len(shape) > 1 else 1
+    K = int(np.prod(shape[1:], dtype=np.int64)) if len(shape) > 1 else 1
     for r0 in range(0, M, rows_per):
         r1 = min(M, r0 + rows_per)
         rng = np.random.default_rng([seed, sum(map(ord, src)), r0])
@@ -248,6 +276,72 @@ def tensor_chunks(name, shape, dtype, seed, untied=False, rows_per=8192):
             yield x.astype("<f2").tobytes()
         else:
             yield x.astype("<f4").tobytes()
+
+
+def tensor_list_lfm3(sh, lm_head):
+    """LFM3 tensors of one layer type (conv or attention) beside the shared MLP
+    and the four sandwich norms, in the checkpoint's own names."""
+    dim, hid, L = sh["dim"], sh["hidden"], sh["layers"]
+    H, KV, hd, k = sh["heads"], sh["kv_heads"], sh["head_dim"], sh["conv_k"]
+    t = [("model.embed_tokens.weight", (LFM3_VOCAB_SIZE, dim))]
+    for l, kind in enumerate(sh["layer_types"]):
+        p = f"model.layers.{l}"
+        t += [(f"{p}.feed_forward.w1.weight", (hid, dim)),
+              (f"{p}.feed_forward.w2.weight", (dim, hid)),
+              (f"{p}.feed_forward.w3.weight", (hid, dim)),
+              (f"{p}.ffn_norm.weight", (dim,)),
+              (f"{p}.operator_norm.weight", (dim,)),
+              (f"{p}.post_ffn_norm.weight", (dim,)),
+              (f"{p}.post_operator_norm.weight", (dim,))]
+        if kind == "conv":
+            t += [(f"{p}.conv.conv.weight", (dim, 1, k)),
+                  (f"{p}.conv.in_proj.weight", (3 * dim, dim)),
+                  (f"{p}.conv.out_proj.weight", (dim, dim))]
+        else:
+            t += [(f"{p}.self_attn.gate_proj.weight", (H, dim)),
+                  (f"{p}.self_attn.k_norm.weight", (hd,)),
+                  (f"{p}.self_attn.k_proj.weight", (KV * hd, dim)),
+                  (f"{p}.self_attn.o_proj.weight", (dim, H * hd)),
+                  (f"{p}.self_attn.q_norm.weight", (hd,)),
+                  (f"{p}.self_attn.q_proj.weight", (H * hd, dim)),
+                  (f"{p}.self_attn.v_proj.weight", (KV * hd, dim))]
+    t.append(("model.embedding_norm.weight", (dim,)))
+    if lm_head:
+        t.append(("lm_head.weight", (LFM3_VOCAB_SIZE, dim)))
+    return t
+
+
+def config_lfm3(sh, untied=False):
+    return {
+        "architectures": ["Lfm3ForCausalLM"],
+        "bos_token_id": LFM3_SPECIAL_BASE + 1,       # <|startoftext|>
+        "conv_L_cache": sh["conv_k"],
+        "conv_bias": False,
+        "dtype": "bfloat16",
+        "eos_token_id": LFM3_SPECIAL_BASE + 7,       # <|im_end|>
+        "head_dim": sh["head_dim"],
+        "hidden_act": "silu",
+        "hidden_size": sh["dim"],
+        "intermediate_size": sh["hidden"],
+        "layer_types": list(sh["layer_types"]),
+        "max_position_embeddings": 262144,
+        "model_type": "lfm3",
+        "norm_eps": 1e-5,
+        "num_attention_heads": sh["heads"],
+        "num_hidden_layers": sh["layers"],
+        "num_key_value_heads": sh["kv_heads"],
+        "pad_token_id": LFM3_SPECIAL_BASE,           # <|pad|>
+        "rope_parameters": {
+            "full_attention": {"partial_rotary_factor": 0.5, "rope_theta": 1000000.0, "rope_type": "default"},
+            "sliding_attention": {"rope_theta": 10000.0, "rope_type": "default"},
+        },
+        "sliding_window": sh["window"],
+        "tie_word_embeddings": not untied,
+        "transformers_version": "5.12.1",
+        "use_cache": True,
+        "use_sandwich_norm": True,
+        "vocab_size": LFM3_VOCAB_SIZE,
+    }
 
 
 def write_shards(out, tensors, n_shards, dtype, seed, index, untied=False):
@@ -285,7 +379,10 @@ def write_shards(out, tensors, n_shards, dtype, seed, index, untied=False):
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[1])
     ap.add_argument("--out", required=True)
-    ap.add_argument("--shape", default="tiny", choices=sorted(SHAPES))
+    ap.add_argument("--arch", default="qwen3", choices=["qwen3", "lfm3"],
+                    help="model family of the fabricated checkpoint")
+    ap.add_argument("--shape", default=None,
+                    help=f"qwen3: {sorted(SHAPES)}; lfm3: {sorted(SHAPES_LFM3)} (default tiny / lfm3tiny)")
     ap.add_argument("--shards", type=int, default=1)
     ap.add_argument("--no-index", action="store_true", help="sharded, but no model.safetensors.index.json")
     ap.add_argument("--lm-head", action="store_true", help="also store lm_head.weight (equal to embed_tokens)")
@@ -294,25 +391,36 @@ def main():
     ap.add_argument("--merges", default="string", choices=["string", "list"], help="tokenizer.json merges style")
     ap.add_argument("--seed", type=int, default=20261129)
     a = ap.parse_args()
-    sh = SHAPES[a.shape]
+    shapes = SHAPES if a.arch == "qwen3" else SHAPES_LFM3
+    shape = a.shape or ("tiny" if a.arch == "qwen3" else "lfm3tiny")
+    if shape not in shapes:
+        ap.error(f"--shape {shape!r} is not one of {sorted(shapes)} for --arch {a.arch}")
+    sh = shapes[shape]
     os.makedirs(a.out, exist_ok=True)
-    cfg = {
-        "architectures": ["Qwen3ForCausalLM"], "attention_bias": False, "attention_dropout": 0.0,
-        "bos_token_id": 151643, "eos_token_id": 151645, "head_dim": sh["head_dim"], "hidden_act": "silu",
-        "hidden_size": sh["dim"], "initializer_range": 0.02, "intermediate_size": sh["hidden"],
-        "max_position_embeddings": 40960, "max_window_layers": sh["layers"], "model_type": "qwen3",
-        "num_attention_heads": sh["heads"], "num_hidden_layers": sh["layers"],
-        "num_key_value_heads": sh["kv_heads"], "rms_norm_eps": 1e-06, "rope_scaling": None,
-        "rope_theta": 1000000, "sliding_window": None, "tie_word_embeddings": not a.untied,
-        "torch_dtype": "bfloat16", "transformers_version": "4.51.0", "use_cache": True,
-        "use_sliding_window": False, "vocab_size": VOCAB_SIZE,
-    }
+    if a.arch == "lfm3":
+        cfg = config_lfm3(sh, a.untied)
+        tokenizer = make_tokenizer(a.merges, LFM3_SPECIALS, LFM3_SPECIAL_BASE)
+        tensors = tensor_list_lfm3(sh, a.lm_head or a.untied)
+    else:
+        cfg = {
+            "architectures": ["Qwen3ForCausalLM"], "attention_bias": False, "attention_dropout": 0.0,
+            "bos_token_id": 151643, "eos_token_id": 151645, "head_dim": sh["head_dim"], "hidden_act": "silu",
+            "hidden_size": sh["dim"], "initializer_range": 0.02, "intermediate_size": sh["hidden"],
+            "max_position_embeddings": 40960, "max_window_layers": sh["layers"], "model_type": "qwen3",
+            "num_attention_heads": sh["heads"], "num_hidden_layers": sh["layers"],
+            "num_key_value_heads": sh["kv_heads"], "rms_norm_eps": 1e-06, "rope_scaling": None,
+            "rope_theta": 1000000, "sliding_window": None, "tie_word_embeddings": not a.untied,
+            "torch_dtype": "bfloat16", "transformers_version": "4.51.0", "use_cache": True,
+            "use_sliding_window": False, "vocab_size": VOCAB_SIZE,
+        }
+        tokenizer = make_tokenizer(a.merges)
+        tensors = tensor_list(sh, a.lm_head or a.untied)
     with open(os.path.join(a.out, "config.json"), "w") as f:
         json.dump(cfg, f, indent=2)
     with open(os.path.join(a.out, "tokenizer.json"), "w", encoding="utf-8") as f:
-        json.dump(make_tokenizer(a.merges), f, ensure_ascii=False)
-    write_shards(a.out, tensor_list(sh, a.lm_head or a.untied), a.shards, a.dtype, a.seed, not a.no_index, a.untied)
-    print(f"wrote {a.out} (shape {a.shape}, {a.shards} shard(s), {a.dtype})", file=sys.stderr)
+        json.dump(tokenizer, f, ensure_ascii=False)
+    write_shards(a.out, tensors, a.shards, a.dtype, a.seed, not a.no_index, a.untied)
+    print(f"wrote {a.out} (arch {a.arch}, shape {shape}, {a.shards} shard(s), {a.dtype})", file=sys.stderr)
 
 
 if __name__ == "__main__":

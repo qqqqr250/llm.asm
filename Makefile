@@ -516,6 +516,8 @@ export-check: $(TARGET) qwen3-8b-check
 	python3 scripts/test_export.py --work $(BUILD)/export-test --engine $(TARGET)
 	python3 scripts/test_verify_export_qwen35.py --work $(BUILD)/verify-qwen35-test
 	python3 scripts/test_export_gguf_qwen3.py --engine $(TARGET) $(GGUF_CHECK_ARGS)
+	# LFM3 (.asmbin v5) is export-only: the NumPy reference is the ground truth
+	python3 scripts/test_export_lfm3.py --work $(BUILD)/lfm3-export-test
 
 # --pretok against the reference tokenizer (Hugging Face `tokenizers`; skipped
 # without it) and the default against plain BPE, on a fabricated model.

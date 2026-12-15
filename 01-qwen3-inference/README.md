@@ -133,7 +133,7 @@ Both formats are auto-detected at load time (`model_init`) by `HDR_VERSION` / `H
 
 The exporter also reads sharded checkpoints (`model-0000N-of-0000M.safetensors`, with or without `model.safetensors.index.json`), such as `Qwen/Qwen3-1.7B` and `Qwen/Qwen3-4B`: point `--model-dir` at the download. It quantizes a block of rows at a time, so peak RAM stays far below the checkpoint size, and it exports an untied `lm_head` (`Qwen3-8B`) as a separate Q8_0 matrix whose offset is stored at header byte 112 (0 for tied models). `make export-check` runs it on fabricated checkpoints (no real weights needed).
 
-Q4_0 and Q4_K use `.asmbin` v4 (`HDR_FLAG_Q4_LAYERS`, optional `HDR_FLAG_Q4_EMBED` / `HDR_FLAG_Q4K`). Offset 112 is `HDR_OFF_LM_HEAD` (u64 offset of an untied Q8_0 lm_head, 0 = tied embeddings); the Q4 mask is a u32 at offset 120, and bytes 124..127 are reserved. v3 is reserved for Qwen3.5 hybrid and is rejected. The same kernel still loads v1/v2 Q8_0 files. Default Q4_K export uses the committed importance matrix when present, and still streams one row-block at a time:
+Q4_0 and Q4_K use `.asmbin` v4 (`HDR_FLAG_Q4_LAYERS`, optional `HDR_FLAG_Q4_EMBED` / `HDR_FLAG_Q4K`). Offset 112 is `HDR_OFF_LM_HEAD` (u64 offset of an untied Q8_0 lm_head, 0 = tied embeddings); the Q4 mask is a u32 at offset 120, and bytes 124..127 are reserved. v3 is reserved for Qwen3.5 hybrid and v5 for LFM3 (export only; [scripts/ASMBIN_V5.md](../scripts/ASMBIN_V5.md)); this kernel rejects both. The same kernel still loads v1/v2 Q8_0 files. Default Q4_K export uses the committed importance matrix when present, and still streams one row-block at a time:
 
 ```bash
 # Q4_K (same row stride as Q4_0, 4.5 bits/weight; 0.6B is 404 MiB)

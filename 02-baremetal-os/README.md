@@ -64,7 +64,7 @@ There is no dynamic section in this file.
 
 The native loader built by `scripts/mkuefi.sh` can also boot Qwen3
 `.asmbin` v4 Q4_0 or Q4_K models with a kernel built for that quantization.
-Qwen3.5 v3 and Phase 1 packed Q1_0 models are not supported by this loader.
+Qwen3.5 v3, LFM3 v5 and Phase 1 packed Q1_0 models are not supported by this loader.
 
 ### Option A: Instant QEMU KVM Boot (~85 ms)
 

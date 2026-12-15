@@ -50,11 +50,22 @@ MODEL_ARCH=qwen35). With --quant q4_0 (and optionally --q8-keep) its W_proj
 (qkv), W_out (o), W_gateup and W_down slots are written Q4_0, still as v3:
 flags2 FLAG2_EXT_QUANT (4) plus the per-slot weight types in the descriptor.
 
+LFM3 (LiquidAI hybrid: gated short convolutions beside full and sliding-window
+attention, e.g. LiquidAI/LFM3-1.7B) is detected from config.json and written as
+.asmbin v5 (scripts/ASMBIN_V5.md): a 256-byte header carrying one RoPE base per
+attention type, a per-layer descriptor table, and Q8_0 projections beside fp32
+norms, the per-head attention gate and the short-conv taps. v5 is export and
+reference only for now: scripts/lfm3_ref.py runs the file in NumPy and
+scripts/verify_export_lfm3.py compares it with the checkpoint, while no engine
+reads v5 yet.
+
 Usage:
   Qwen3-0.6B  -> v2 (FP16 scales, default) or v1 (--scale-dtype fp32); the original uniform-layer layout.
   Qwen3.5-2B, Qwen3.8-27B -> v3, auto-detected from config.json (needs the kernel built with MODEL_ARCH=qwen35).
+  LFM3-1.7B   -> v5, auto-detected from config.json (export/reference only, see scripts/ASMBIN_V5.md).
   python3 scripts/export_weights.py --model-dir models/qwen3-0.6b-bf16 --out models/qwen3-0.6b-q8_0.asmbin
   python3 scripts/export_weights.py --model-dir models/qwen3.5-2b-bf16 --out models/qwen35-2b-q8_0-v3.asmbin
+  python3 scripts/export_weights.py --model-dir models/LFM3-1.7B --out models/lfm3-1.7b-q8_0.asmbin
 
 Format v3 (Qwen3.5 only, see scripts/ASMBIN_V3.md): 256-byte header + per-layer descriptor table (layer type +
 16 absolute u64 tensor offsets per layer, see scripts/ASMBIN_V3.md). The kernel finds every layer tensor
@@ -120,6 +131,15 @@ HEADER_SIZE = 128
 HEADER_SIZE_V3 = 256
 DESC_STRIDE = 136  # u32 type, u32 qtypes (2 bits at bit 2*slot: 0 Q8_0, 1 Q4_0), 16 x u64 absolute file offsets
 N_DESC_SLOTS = 16
+# v5 (LFM3): same 136-byte descriptor, a layer type that also names the
+# sliding-window variant, and flags2 bits for the per-head gate and the
+# sandwich norms. The header grows to 256 bytes for the per-type RoPE fields.
+VERSION_V5 = 5
+HEADER_SIZE_V5 = 256
+LAYER_TYPE_SHORT_CONV = 1    # v5: gated depthwise convolution of kernel conv_k
+LAYER_TYPE_SLIDING_ATTN = 2  # v5: causal attention over the last sliding_window keys
+FLAG2_PER_HEAD_GATE = 8      # v5: sigmoid gate on the attention output, one weight per head
+FLAG2_SANDWICH_NORM = 16     # v5: post_operator_norm / post_ffn_norm after each sublayer
 TOK_HEADER_SIZE = 64
 HT_BITS = 19
 HT_SIZE = 1 << HT_BITS  # 524,288 slots for 151,387 merges (load factor ~0.289)
@@ -1348,10 +1368,285 @@ def export_model_v3(model_dir: str, out_path: str, max_seq_len: int = 4096, scal
     print(f"  Elapsed      : {dt:.2f} s")
 
 
+# ---------------------------------------------------------------------------
+# LFM3 (LiquidAI): gated short convolution + full/sliding attention, .asmbin v5
+# ---------------------------------------------------------------------------
+
+LFM3_LAYER_TYPES = ("conv", "full_attention", "sliding_attention")
+
+
+def is_lfm3(cfg: dict) -> bool:
+    tcfg = cfg.get("text_config", cfg)
+    return tcfg.get("model_type") == "lfm3" or "Lfm3ForCausalLM" in (cfg.get("architectures") or [])
+
+
+def read_config_lfm3(cfg: dict, name: str = "checkpoint") -> dict:
+    """config.json of an LFM3 text decoder -> the geometry of the v5 header.
+
+    Refuses layouts the file cannot represent: other architectures, biased
+    projections, RoPE types other than plain, unknown layer types, and shapes
+    outside the Q8_0 block or row limits. scripts/lfm3_ref.py imports this
+    function, so the exported file and the reference share one geometry."""
+    tcfg = cfg.get("text_config", cfg)
+
+    def refuse(why):
+        raise ExportError(f"{name}: {why}")
+
+    arch = cfg.get("architectures") or ["Lfm3ForCausalLM"]
+    if tcfg.get("model_type") != "lfm3" or "Lfm3ForCausalLM" not in arch:
+        refuse(f"not an LFM3 text model (model_type={tcfg.get('model_type')!r}, architectures={arch})")
+    if tcfg.get("hidden_act", "silu") != "silu":
+        refuse(f"hidden_act {tcfg.get('hidden_act')!r} is not silu")
+    if tcfg.get("conv_bias", False):
+        refuse("conv_bias is true; v5 stores the short-conv taps without a bias")
+    if tcfg.get("attention_bias", False):
+        refuse("attention_bias is true; v5 stores the projections without a bias")
+
+    dim = int(tcfg["hidden_size"])
+    hidden_dim = int(tcfg["intermediate_size"])
+    n_layers = int(tcfg["num_hidden_layers"])
+    n_heads = int(tcfg["num_attention_heads"])
+    n_kv_heads = int(tcfg["num_key_value_heads"])
+    vocab_size = int(tcfg["vocab_size"])
+    head_dim = int(tcfg.get("head_dim") or 0) or (dim // n_heads if n_heads else 0)
+    layer_types = list(tcfg.get("layer_types") or [])
+    eps = float(tcfg.get("norm_eps", tcfg.get("rms_norm_eps", 1e-5)))
+
+    if min(dim, hidden_dim, n_layers, n_heads, n_kv_heads, head_dim, vocab_size) <= 0:
+        refuse("a dimension in config.json is zero")
+    if not 0.0 < eps < 1.0:
+        refuse(f"norm_eps={eps!r} is outside (0, 1)")
+    if len(layer_types) != n_layers:
+        refuse(f"layer_types has {len(layer_types)} entries for {n_layers} layers; "
+               f"v5 lists one type per layer")
+    unknown = sorted(set(layer_types) - set(LFM3_LAYER_TYPES))
+    if unknown:
+        refuse(f"unknown layer types {unknown}; v5 knows {list(LFM3_LAYER_TYPES)}")
+    if dim % 32 or hidden_dim % 32 or head_dim % 32:
+        refuse("hidden_size, intermediate_size and head_dim must be multiples of 32 (Q8_0 blocks)")
+    if n_heads % n_kv_heads:
+        refuse("num_attention_heads must be a multiple of num_key_value_heads")
+    if max(dim, hidden_dim, n_heads * head_dim) > MAX_K:
+        refuse(f"a matrix row is longer than {MAX_K} values, the engine limit")
+    if n_layers > MAX_LAYERS:
+        refuse(f"more than {MAX_LAYERS} layers")
+
+    conv_k = int(tcfg.get("conv_L_cache") or 0) if "conv" in layer_types else 0
+    if "conv" in layer_types and not 2 <= conv_k <= 16:
+        refuse(f"conv_L_cache={tcfg.get('conv_L_cache')!r} is outside 2..16; v5 stores the taps "
+               f"as one fp32 [conv_L_cache][dim] block")
+    window = int(tcfg.get("sliding_window") or 0) if "sliding_attention" in layer_types else 0
+    if "sliding_attention" in layer_types and window < 1:
+        refuse("sliding_attention layers need sliding_window >= 1")
+
+    rp = tcfg.get("rope_parameters") or {}
+
+    def rope_of(kind: str) -> dict:
+        p = rp.get(kind) or {"rope_theta": tcfg.get("rope_theta")}
+        if float(p.get("rope_theta") or 0.0) <= 0.0:
+            refuse(f"rope_parameters[{kind!r}] has no positive rope_theta")
+        if p.get("rope_type", "default") != "default":
+            refuse(f"rope_parameters[{kind!r}].rope_type={p.get('rope_type')!r}; v5 stores plain RoPE only")
+        factor = float(p.get("partial_rotary_factor", 1.0))
+        if not 0.0 < factor <= 1.0:
+            refuse(f"rope_parameters[{kind!r}].partial_rotary_factor={factor} is outside (0, 1]")
+        # LFM3 keeps the full-head-dimension frequency progression and zeroes the
+        # inverse frequencies past 2 * (int(factor * head_dim) // 2) angles, so the
+        # tail of each head half stays unrotated instead of shrinking the rotation.
+        rot_dim = 2 * (int(factor * head_dim) // 2)
+        if rot_dim <= 0:
+            refuse(f"rope_parameters[{kind!r}] rotates no dimension")
+        return dict(theta=float(p["rope_theta"]), rot_dim=rot_dim)
+
+    types = set(layer_types)
+    return dict(
+        dim=dim, hidden_dim=hidden_dim, n_layers=n_layers, n_heads=n_heads,
+        n_kv_heads=n_kv_heads, head_dim=head_dim, vocab_size=vocab_size, eps=eps,
+        conv_k=conv_k, sliding_window=window, layer_types=layer_types,
+        sandwich=bool(tcfg.get("use_sandwich_norm", False)),
+        head_gate=True,  # every LFM3 attention layer gates its output per head
+        tied=bool(cfg.get("tie_word_embeddings", tcfg.get("tie_word_embeddings", True))),
+        rope_full=rope_of("full_attention") if "full_attention" in types else None,
+        rope_slide=rope_of("sliding_attention") if "sliding_attention" in types else None,
+    )
+
+
+def export_model_v5(model_dir: str, out_path: str, max_seq_len: int = 4096, scale_dtype: str = "fp16"):
+    """Export an LFM3 checkpoint as .asmbin v5 (scripts/ASMBIN_V5.md)."""
+    t0 = time.time()
+    use_fp16 = scale_dtype == "fp16"
+    with open(os.path.join(model_dir, "config.json"), "r") as f:
+        cfg = json.load(f)
+    c = read_config_lfm3(cfg, os.path.basename(os.path.normpath(model_dir)))
+    dim, hidden_dim, n_layers = c["dim"], c["hidden_dim"], c["n_layers"]
+    n_heads, head_dim, vocab_size = c["n_heads"], c["head_dim"], c["vocab_size"]
+    conv_k, layer_types, pre = c["conv_k"], c["layer_types"], "model."
+    q_dim, kv_dim = n_heads * head_dim, c["n_kv_heads"] * head_dim
+
+    ck = Checkpoint(model_dir)
+    tok_path = os.path.join(model_dir, "tokenizer.json")
+    tok_cfg = os.path.join(model_dir, "tokenizer_config.json")
+
+    os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
+    tok_blob = build_tokenizer_blob(tok_path, vocab_size, tok_cfg)
+    tids = tokenizer_ids(tok_path, tok_cfg)
+    if tids["argmax_limit"] > vocab_size:
+        raise ExportError(f"tokenizer ids reach {tids['argmax_limit'] - 1}, past vocab_size {vocab_size}")
+    print(f"Architecture: lfm3 ({n_layers} layers: {layer_types.count('conv')} short-conv, "
+          f"{layer_types.count('full_attention')} full-attention, "
+          f"{layer_types.count('sliding_attention')} sliding-attention)")
+
+    with closing(ck), atomic_output(out_path) as out:
+        def put_f32(arr, shape, what):
+            arr = np.asarray(arr, dtype=np.float32)
+            if arr.shape != tuple(shape):
+                raise ExportError(f"{what}: got {arr.shape}, expected {tuple(shape)}")
+            require_finite(arr, what)
+            off = pad64(out)
+            out.write(arr.astype("<f4").tobytes())
+            return off
+
+        def put_q8(mats, K, what):
+            """Write [rows, K] tensors back to back as per-row split Q8_0."""
+            off = pad64(out)
+            step = max(1, CHUNK_ELEMS // K)
+            for name, rows in mats:
+                shape = ck.shape(name)
+                if shape != (rows, K):
+                    raise ExportError(f"{name}: got {shape}, expected {(rows, K)} ({what})")
+                for r0 in range(0, rows, step):
+                    m = ck.read_rows_f32(name, r0, min(r0 + step, rows))
+                    out.write(quantize_matrix_q8_0_row_split(m, scale_dtype=scale_dtype))
+                    del m
+            return off
+
+        # Reserve header + per-layer descriptor table
+        out.write(b"\x00" * HEADER_SIZE_V5)
+        off_layer_table = pad64(out)
+        out.write(b"\x00" * (DESC_STRIDE * n_layers))
+
+        # 1. Tokenizer section
+        off_tokenizer = pad64(out)
+        out.write(tok_blob)
+
+        # 2. Tied embedding / LM head
+        off_embed = pad64(out)
+        ename = pre + "embed_tokens.weight"
+        tied_check = "lm_head.weight" if c["tied"] and "lm_head.weight" in ck else None
+        max_diff = write_q8_matrix(out, ck, ename, (vocab_size, dim), scale_dtype, tied_check=tied_check)
+        if tied_check is not None:
+            if max_diff != 0.0:
+                raise ExportError(f"tie_word_embeddings=True but lm_head.weight differs (max_diff={max_diff})")
+            print("Verified embed_tokens == lm_head exact (max_diff=0.0)")
+
+        # 3. Layers: small fp32 tensors first, then the Q8_0 matrices
+        off_layers = pad64(out)
+        descs = []
+        for l in range(n_layers):
+            kind = layer_types[l]
+            p = pre + f"layers.{l}."
+            s = [0] * N_DESC_SLOTS
+            s[0] = put_f32(ck.read_f32(p + "operator_norm.weight"), (dim,), p + "operator_norm.weight")
+            s[9] = put_f32(ck.read_f32(p + "ffn_norm.weight"), (dim,), p + "ffn_norm.weight")
+            if c["sandwich"]:
+                s[1] = put_f32(ck.read_f32(p + "post_operator_norm.weight"), (dim,),
+                               p + "post_operator_norm.weight")
+                s[10] = put_f32(ck.read_f32(p + "post_ffn_norm.weight"), (dim,), p + "post_ffn_norm.weight")
+            if kind == "conv":
+                a = p + "conv."
+                ltype = LAYER_TYPE_SHORT_CONV
+                s[2] = put_q8([(a + "in_proj.weight", 3 * dim)], dim, "in_proj")
+                s[3] = put_q8([(a + "out_proj.weight", dim)], dim, "out_proj")
+                cw = ck.read_f32(a + "conv.weight")
+                if cw.shape != (dim, 1, conv_k):
+                    raise ExportError(f"{a}conv.weight: got {cw.shape}, expected {(dim, 1, conv_k)}")
+                # tap-major [conv_k][dim]; tap conv_k-1 is the current token
+                s[6] = put_f32(np.ascontiguousarray(cw[:, 0, :].T), (conv_k, dim), a + "conv.weight")
+            else:
+                a = p + "self_attn."
+                ltype = LAYER_TYPE_FULL_ATTN if kind == "full_attention" else LAYER_TYPE_SLIDING_ATTN
+                s[2] = put_q8([(a + "q_proj.weight", q_dim), (a + "k_proj.weight", kv_dim),
+                               (a + "v_proj.weight", kv_dim)], dim, "qkv")
+                s[3] = put_q8([(a + "o_proj.weight", dim)], q_dim, "o_proj")
+                s[6] = put_q8([(a + "gate_proj.weight", n_heads)], dim, "gate_proj")
+                s[7] = put_f32(ck.read_f32(a + "q_norm.weight"), (head_dim,), a + "q_norm.weight")
+                s[8] = put_f32(ck.read_f32(a + "k_norm.weight"), (head_dim,), a + "k_norm.weight")
+            s[4] = put_q8([(p + "feed_forward.w1.weight", hidden_dim),
+                           (p + "feed_forward.w3.weight", hidden_dim)], dim, "w1|w3")
+            s[5] = put_q8([(p + "feed_forward.w2.weight", dim)], hidden_dim, "w2")
+            pad64(out)
+            descs.append(struct.pack("<II16Q", ltype, 0, *s))
+            assert len(descs[-1]) == DESC_STRIDE
+            if (l + 1) % 6 == 0 or l == n_layers - 1:
+                print(f"  Exported layer {l + 1}/{n_layers}", flush=True)
+
+        # 4. Final norm, then an untied lm_head when the checkpoint has one
+        off_final_norm = pad64(out)
+        final_norm = ck.read_f32(pre + "embedding_norm.weight")
+        if final_norm.shape != (dim,):
+            raise ExportError(f"{pre}embedding_norm.weight: got {final_norm.shape}, expected {(dim,)}")
+        out.write(final_norm.astype("<f4").tobytes())
+        off_lm_head = 0
+        if not c["tied"]:
+            if "lm_head.weight" not in ck:
+                raise ExportError("tie_word_embeddings is false but the checkpoint has no lm_head.weight")
+            off_lm_head = pad64(out)
+            write_q8_matrix(out, ck, "lm_head.weight", (vocab_size, dim), scale_dtype)
+        file_size = pad64(out)
+
+        out.seek(off_layer_table)
+        out.write(b"".join(descs))
+
+        flags = (FLAG_TIED_EMB if c["tied"] else 0) | FLAG_QK_NORM | (FLAG_FP16_SCALES if use_fp16 else 0)
+        flags2 = (FLAG2_PER_HEAD_GATE if c["head_gate"] else 0) | (FLAG2_SANDWICH_NORM if c["sandwich"] else 0)
+        conv_mask = sum(1 << l for l, t in enumerate(layer_types) if t == "conv")
+        slide_mask = sum(1 << l for l, t in enumerate(layer_types) if t == "sliding_attention")
+        rf, rs = c["rope_full"], c["rope_slide"]
+        header = struct.pack(
+            "<4sIIIIIIIIIfffIII",
+            MAGIC, VERSION_V5, dim, hidden_dim, n_layers, n_heads, c["n_kv_heads"], head_dim,
+            vocab_size, max_seq_len,
+            c["eps"],
+            rf["theta"] if rf else 0.0, rs["theta"] if rs else 0.0,
+            c["sliding_window"], conv_k, flags,
+        )
+        header += struct.pack(
+            "<QQQQQQQQ",
+            off_tokenizer, off_embed, off_layers, 0, off_final_norm, file_size, off_lm_head, 0,
+        )
+        header += struct.pack(
+            "<QQQIIIIII",
+            off_layer_table, conv_mask, slide_mask,
+            rf["rot_dim"] if rf else 0, rs["rot_dim"] if rs else 0, flags2, 0, 0, 0,
+        )
+        header += struct.pack(
+            "<10I",
+            tids["endoftext"], tids["im_start"], tids["im_end"], tids["think_start"], tids["think_end"],
+            tids["user"], tids["assistant"], tids["nl"], tids["nl2"], tids["argmax_limit"],
+        )
+        header += b"\x00" * (HEADER_SIZE_V5 - len(header))
+        assert len(header) == HEADER_SIZE_V5
+        out.seek(0)
+        out.write(header)
+
+    print(f"\nExport complete: {out_path}")
+    print(f"  Format       : .asmbin v{VERSION_V5} (scale_dtype={scale_dtype}, "
+          f"flags=0x{flags:x}, flags2=0x{flags2:x})")
+    print(f"  Layers       : {n_layers} (conv mask=0x{conv_mask:x}, sliding mask=0x{slide_mask:x})")
+    print(f"  Total size   : {file_size:,} bytes ({file_size / (1024**2):.2f} MiB)")
+    print(f"  off_tokenizer: {off_tokenizer:,}")
+    print(f"  off_embed    : {off_embed:,}")
+    print(f"  off_layertbl : {off_layer_table:,} ({n_layers} x {DESC_STRIDE} B)")
+    print(f"  off_layers   : {off_layers:,}")
+    print(f"  off_final_nrm: {off_final_norm:,}")
+    print(f"  Elapsed      : {time.time() - t0:.2f} s")
+
+
 def main():
     ap = argparse.ArgumentParser(
-        description="Export a Qwen3 dense model (Qwen3-0.6B, 1.7B, 4B tied; Qwen3-8B untied; .asmbin v1/v2/v4) or "
-                    "Qwen3.5-2B (.asmbin v3) from Hugging Face safetensors (one file or shards) to .asmbin Q8_0, Q4_0 or Q4_K")
+        description="Export a Qwen3 dense model (Qwen3-0.6B, 1.7B, 4B tied; Qwen3-8B untied; .asmbin v1/v2/v4), "
+                    "Qwen3.5-2B (.asmbin v3) or LFM3 (.asmbin v5) from Hugging Face safetensors (one file or shards) "
+                    "to .asmbin Q8_0, Q4_0 or Q4_K")
     ap.add_argument("--model-dir", default="models/qwen3-0.6b-bf16",
                     help="Directory with config.json, tokenizer.json and model.safetensors or "
                          "model-0000N-of-0000M.safetensors shards (model.safetensors.index.json optional)")
@@ -1373,7 +1668,12 @@ def main():
     try:
         with open(os.path.join(args.model_dir, "config.json"), "r") as f:
             cfg = json.load(f)
-        if is_qwen35(cfg):  # Qwen3.5 is v3; --quant q4_0 writes Q4_0 slots (flags2 FLAG2_EXT_QUANT)
+        if is_lfm3(cfg):  # LFM3 is v5; projections are Q8_0 only for now
+            if args.quant != "q8_0" or args.embed_quant != "q8_0" or args.q8_keep or args.imatrix:
+                raise ExportError("LFM3 (.asmbin v5) is written Q8_0 only: no --quant q4_0/q4_k, "
+                                  "--embed-quant, --q8-keep or --imatrix yet")
+            export_model_v5(args.model_dir, args.out, args.max_seq_len, scale_dtype=args.scale_dtype)
+        elif is_qwen35(cfg):  # Qwen3.5 is v3; --quant q4_0 writes Q4_0 slots (flags2 FLAG2_EXT_QUANT)
             if args.quant == "q4_k" or args.embed_quant != "q8_0" or args.imatrix:
                 raise ExportError("Qwen3.5 (.asmbin v3) supports --quant q8_0 or q4_0 with a Q8_0 embedding "
                                   "and no --imatrix")

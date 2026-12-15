@@ -364,6 +364,8 @@ jobs:
           python3 scripts/test_sampling_cdf.py
           make test-q4
           make test-q8r
+      - name: LFM3 exporter and NumPy reference (fabricated tiny checkpoint, .asmbin v5)
+        run: python3 scripts/test_export_lfm3.py --work build/lfm3-export-test
       - name: Kernel is a valid Multiboot 1 image
         run: |
           sudo apt-get install -y --no-install-recommends grub-common
