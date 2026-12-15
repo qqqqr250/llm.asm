@@ -41,7 +41,7 @@ All integers are little endian. Every tensor and section start is 64-byte aligne
 | 144 | u64 | sliding_mask | bit `l` = 1 → layer `l` is a sliding-attention layer |
 | 152 | u32 | rot_dim_full | 64 = `2 * (int(0.5 * head_dim) // 2)` |
 | 156 | u32 | rot_dim_sliding | 128 (full rotary); 0 when there are no such layers |
-| 160 | u32 | flags2 | 24 = PER_HEAD_GATE(8) \| SANDWICH_NORM(16); EXT_QUANT(4) unused |
+| 160 | u32 | flags2 | 24 = PER_HEAD_GATE(8) \| SANDWICH_NORM(16); bits 1–2 and 4 are v3's gate/norm-baking/extended-quant flags and stay 0 |
 | 164 | u32 | reserved | 0 |
 | 168 | u64 | reserved | 0 |
 | 176 | u32 | tok_endoftext | 124895 `<\|endoftext\|>` |
