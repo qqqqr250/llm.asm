@@ -12,7 +12,11 @@ bits 64
 default rel
 
 %include "kfd_consts.inc"
+%ifdef GFX1100
+%include "rdna3.inc"
+%else
 %include "rdna2.inc"
+%endif
 
 extern g_kfd
 extern kfd_init
@@ -27,12 +31,18 @@ extern kfd_now_ns
 %define CHECK_EDGE  256
 
 section .rodata
+%ifdef GFX1100
+msg_banner: db "=== llm.asm RDNA3 GEMV Q8_0 (hand-assembled gemv_q8_kernel) ===", 10, 0
+%else
 msg_banner: db "=== llm.asm RDNA2 GEMV Q8_0 (hand-assembled gemv_q8_kernel) ===", 10, 0
+%endif
 msg_fail:   db "[FAIL] step ", 0
 msg_bad:    db "[FAIL] mismatch row=", 0
 msg_got:    db " gpu*1e3=", 0
 msg_exp:    db " ref*1e3=", 0
 msg_passA:  db "[PASS] A: 4096 x 2048, all 4096 rows match the CPU reference", 10, 0
+msg_passA2: db "[PASS] A (ksplit=1, S=2): 4096 x 2048, all 4096 rows match the CPU reference", 10, 0
+msg_passA3: db "[PASS] C (ksplit=2,3, S=4,8): 256 x 8192, all 256 rows match the CPU reference", 10, 0
 msg_passB:  db "[PASS] B: 151936 x 1024, first/last 256 rows match the CPU reference", 10, 0
 msg_vram:   db "  B from VRAM : ", 0
 msg_gtt:    db "  B from RAM  : ", 0
@@ -54,6 +64,8 @@ alignb 8
 rng:        resq 1
 cur_N:      resq 1
 cur_K:      resq 1
+cur_ksplit: resd 1
+alignb 8
 cur_rowb:   resq 1
 cur_W:      resq 1                        ; GTT copy (CPU-visible)
 cur_Wv:     resq 1                        ; VRAM copy
@@ -237,12 +249,19 @@ run:
     shr     rdx, 10
     mov     [rax + 32], edx
     mov     dword [rax + 40], 0             ; acc = 0: y = W x
+    mov     ecx, [cur_ksplit]
+    mov     [rax + 44], ecx                 ; ksplit (S = 1 << ksplit waves per 4 rows)
     mov     rdi, [code_va]
     mov     rsi, rax
     mov     rdx, [cur_N]
     shl     rdx, 3                          ; 8 work-items per row
-    mov     ecx, 256
+    shl     rdx, cl                         ; * S for split-K
     xor     r8d, r8d
+    test    ecx, ecx
+    jz      .nolds
+    mov     r8d, 128                        ; 8 waves * 16 bytes LDS reduction
+.nolds:
+    mov     ecx, 256
     call    kfd_dispatch
     mov     ebx, 20
     test    rax, rax
@@ -383,7 +402,8 @@ _start:
     call    alloc_or_die
     mov     [karg_va], rax
 
-    ; ---- A: exact check, all rows
+    ; ---- A: exact check, all rows (S = 1 and split-K S = 2)
+    mov     dword [cur_ksplit], 0
     mov     edi, 4096
     mov     esi, 2048
     call    setup
@@ -395,7 +415,36 @@ _start:
     lea     rdi, [msg_passA]
     call    kfd_puts
 
+    mov     dword [cur_ksplit], 1
+    mov     rdi, [cur_Wv]
+    call    run
+    xor     edi, edi
+    mov     esi, 4096
+    call    check_rows
+    lea     rdi, [msg_passA2]
+    call    kfd_puts
+
+    ; ---- C: split-K S = 4 (ksplit=2) and S = 8 (ksplit=3)
+    mov     edi, 256
+    mov     esi, 8192
+    call    setup
+    mov     dword [cur_ksplit], 2
+    mov     rdi, [cur_Wv]
+    call    run
+    xor     edi, edi
+    mov     esi, 256
+    call    check_rows
+    mov     dword [cur_ksplit], 3
+    mov     rdi, [cur_Wv]
+    call    run
+    xor     edi, edi
+    mov     esi, 256
+    call    check_rows
+    lea     rdi, [msg_passA3]
+    call    kfd_puts
+
     ; ---- B: lm_head shape
+    mov     dword [cur_ksplit], 0
     mov     edi, 151936
     mov     esi, 1024
     call    setup

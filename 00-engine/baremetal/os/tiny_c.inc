@@ -428,8 +428,10 @@ tc_alloc_static:
 .aligned:
     mov ecx,eax
     add ecx,edi
+    jc .oom
     cmp ecx,TC_DATA_STATIC_MAX
     jbe .ok
+.oom:
     lea rdi,[k_tc_err_datafull]
     jmp tc_error
 .ok:
@@ -626,7 +628,9 @@ tc_pp_atom:
     ret
 .paren:
     inc qword [tc_src_cur]
+    call tc_enter_depth
     call tc_pp_expr
+    call tc_leave_depth
     test edx,edx
     jz .bad
     mov rbx,rax
@@ -643,18 +647,24 @@ tc_pp_atom:
     ret
 .neg:
     inc qword [tc_src_cur]
+    call tc_enter_depth
     call tc_pp_atom
+    call tc_leave_depth
     neg rax
     pop rbx
     ret
 .pos:
     inc qword [tc_src_cur]
+    call tc_enter_depth
     call tc_pp_atom
+    call tc_leave_depth
     pop rbx
     ret
 .bnot:
     inc qword [tc_src_cur]
+    call tc_enter_depth
     call tc_pp_atom
+    call tc_leave_depth
     not rax
     pop rbx
     ret
@@ -828,6 +838,12 @@ tc_pp_expr:
     jne .n4
     test rax,rax
     jz .bad
+    cmp rax,-1
+    jne .pp_div
+    mov rcx,0x8000000000000000
+    cmp rbx,rcx
+    je .lp
+.pp_div:
     mov rcx,rax
     mov rax,rbx
     cqo
@@ -1434,6 +1450,8 @@ tc_next:
     jmp .adj_ws
 .str_fin:
     mov ecx,[tc_data_end]
+    cmp ecx,TC_DATA_STATIC_MAX
+    jae .str_oom
     mov byte [r13+rcx],0
     inc dword [tc_data_end]
     mov [tc_ival],r12
@@ -1838,7 +1856,9 @@ tc_const_primary:
     ret
 .par:
     call tc_next
+    call tc_enter_depth
     call tc_const_expr
+    call tc_leave_depth
     mov rbx,rax
     mov edi,')'
     lea rsi,[k_tc_err_rparen]
@@ -1848,24 +1868,32 @@ tc_const_primary:
     ret
 .neg:
     call tc_next
+    call tc_enter_depth
     call tc_const_primary
+    call tc_leave_depth
     neg rax
     pop rbx
     ret
 .pos:
     call tc_next
+    call tc_enter_depth
     call tc_const_primary
+    call tc_leave_depth
     pop rbx
     ret
 .bnot:
     call tc_next
+    call tc_enter_depth
     call tc_const_primary
+    call tc_leave_depth
     not rax
     pop rbx
     ret
 .lnot:
     call tc_next
+    call tc_enter_depth
     call tc_const_primary
+    call tc_leave_depth
     test rax,rax
     sete al
     movzx eax,al
@@ -1898,6 +1926,16 @@ tc_const_mul:
     lea rdi,[k_tc_err_div0]
     jmp tc_error
 .dv_ok:
+    cmp rax,-1
+    jne .dv_go
+    mov rcx,0x8000000000000000
+    cmp rbx,rcx
+    jne .dv_go
+    xor edx,edx
+    cmp r12d,'/'
+    cmovne rbx,rdx
+    jmp .lp
+.dv_go:
     mov rcx,rax
     mov rax,rbx
     cqo
@@ -2942,6 +2980,7 @@ tc_parse_ternary:
     call tc_emit
     mov ebx,eax                         ; jz_pc
     call tc_next
+    call tc_enter_depth
     call tc_parse_expr
     call tc_rvalue
     mov edi,OP_JMP
@@ -2955,6 +2994,7 @@ tc_parse_ternary:
     mov esi,[tc_code_len]
     call tc_patch
     call tc_parse_ternary
+    call tc_leave_depth
     call tc_rvalue
     mov edi,r12d
     mov esi,[tc_code_len]
@@ -2999,7 +3039,9 @@ tc_parse_assign:
     xor esi,esi
     call tc_emit
     call tc_next
+    call tc_enter_depth
     call tc_parse_assign
+    call tc_leave_depth
     call tc_rvalue
     ; Scale RHS if lhs is pointer and op is += or -=
     test r12d,TY_PTR_MASK
@@ -3078,7 +3120,9 @@ tc_parse_assign:
     xor esi,esi
     call tc_emit
     call tc_next
+    call tc_enter_depth
     call tc_parse_assign
+    call tc_leave_depth
     call tc_rvalue
     mov edi,r12d
     call tc_emit_store
@@ -3485,7 +3529,10 @@ tc_parse_local_decl:
 .d1_expr:
     call tc_const_expr
     cmp rax,1
-    jge .d1_ok
+    jl .bad_dim
+    cmp rax,4096
+    jbe .d1_ok
+.bad_dim:
     lea rdi,[k_tc_err_arrdim]
     jmp tc_error
 .d1_ok:
@@ -3499,9 +3546,9 @@ tc_parse_local_decl:
     call tc_next
     call tc_const_expr
     cmp rax,1
-    jge .d2_ok
-    lea rdi,[k_tc_err_arrdim]
-    jmp tc_error
+    jl .bad_dim
+    cmp rax,4096
+    ja .bad_dim
 .d2_ok:
     mov [rsp+20],eax
     mov edi,']'
@@ -5386,8 +5433,11 @@ tiny_c_exec:
     je .vm_loop
     cmp r8,TC_DATA_GUARD
     jb .fault_oob
-    lea r10,[r8+rcx]
-    cmp r10,TC_DATA_TOTAL
+    cmp r8,TC_DATA_TOTAL
+    jae .fault_oob
+    mov r10,TC_DATA_TOTAL
+    sub r10,r8
+    cmp rcx,r10
     ja .fault_oob
 .ms_lp:
     mov [r13+r8],r9b
@@ -5487,6 +5537,12 @@ tiny_c_exec:
     jz .fault_div0
     mov r8,rax
     mov rax,rcx
+    cmp r8,-1
+    jne .do_div
+    mov rcx,0x8000000000000000
+    cmp rax,rcx
+    je .vm_loop
+.do_div:
     cqo
     idiv r8
     jmp .vm_loop
@@ -5496,6 +5552,14 @@ tiny_c_exec:
     jz .fault_div0
     mov r8,rax
     mov rax,rcx
+    cmp r8,-1
+    jne .do_mod
+    mov rcx,0x8000000000000000
+    cmp rax,rcx
+    jne .do_mod
+    xor eax,eax
+    jmp .vm_loop
+.do_mod:
     cqo
     idiv r8
     mov rax,rdx

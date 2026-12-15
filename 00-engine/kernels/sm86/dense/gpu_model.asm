@@ -26,6 +26,9 @@ extern k_gemm_q4_k_hmma_sm86, k_gemm_q6_k_hmma_sm86
 extern k_gemm_q4_k_hmma_64x128, k_gemm_q6_k_hmma_64x128
 %ifdef SASS_SM120
 extern k_gemm_q4_k_hmma_sk, k_gemm_q6_k_hmma_sk
+%ifdef RMS_PACK_1024
+extern k_rmsnorm_q8_1_pack
+%endif
 %endif
 extern k_swiglu_batch_outf16
 extern k_quant_q8_1_vec, k_rmsnorm_q8_1
@@ -958,9 +961,19 @@ bake_decode_matvec:
     jmp     .do_alloc
 
 .sel_q4k:
+%ifdef Q4K_DISPATCH_BY_K
+    ; Opt-in (-DQ4K_DISPATCH_BY_K): split K across four warps only for long rows with
+    ; enough output rows, K >= 4096 and M >= 1536; otherwise one warp per row. Chosen on
+    ; a grid of both kernels timed interleaved on GA106 (RTX 3060); not measured elsewhere.
+    cmp     dword [rsp + 8], 4096       ; K
+    jb      .q4k_1w
+    cmp     r15d, 1536
+    jb      .q4k_1w
+%else
     ; Split K across four warps for projections with at most 5120 output rows.
     cmp     r15d, 5120
     ja      .q4k_1w
+%endif
     lea     rsi, [rel k_matvec_q4_k_q8_1_4w]
     mov     edx, r15d
     mov     r8d, 48
@@ -2217,7 +2230,7 @@ gpu_model_init:
     cmp     eax, QCLASS_Q6K
     jne     .dec_emb_alloc
     lea     rsi, [rel k_embed_q6_k]
-    mov     r8d, 32
+    mov     r8d, 40                     ; max R30 -> >=33 regs for SM89/SM120 top-2 reserve
 .dec_emb_alloc:
     mov     rdx, [rbx + CTX_DIM]
     add     rdx, 255
@@ -2287,6 +2300,17 @@ gpu_model_init:
     add     edx, 1023
     shr     edx, 10
     mov     rcx, 1024
+%ifdef SASS_SM120
+%ifdef RMS_PACK_1024
+    cmp     dword [rbx + CTX_DIM], 1024
+    jne     %%generic
+    test    qword %1, 15
+    jnz     %%generic
+    lea     rsi, [rel k_rmsnorm_q8_1_pack]
+    mov     ecx, 256
+%%generic:
+%endif
+%endif
     mov     r8d, 40
     mov     r9d, 0x400
     call    alloc_qmd_slot
@@ -2943,7 +2967,7 @@ gpu_model_init:
     cmp     eax, QCLASS_Q6K
     jne     .bp_emb_alloc
     lea     rsi, [rel k_embed_batch_q6_k]
-    mov     r8d, 32
+    mov     r8d, 40                     ; max R30 -> >=33 regs for SM89/SM120 top-2 reserve
 .bp_emb_alloc:
     mov     rdx, [rbx + CTX_DIM]
     add     rdx, 255
@@ -3145,6 +3169,10 @@ gpu_model_init:
     add     rdx, [rbx + CTX_N_KV_HEADS]
     mov     rcx, 32
     mov     r8d, 40
+    cmp     dword [gg_has_bias], 0
+    je      .k_qk_norm_rope_kv_batch_selected_regs
+    add     r8d, 8                      ; bias variants use R39 -> >=42 regs for SM89/SM120
+.k_qk_norm_rope_kv_batch_selected_regs:
     mov     r9d, 0x400
     call    alloc_qmd_slot
     mov     rax, [rbp + GMOD_VA_PQKV]
@@ -4280,6 +4308,14 @@ gpu_prefill_batch:
     mov     r8d, 0x34444000
     mov     r9d, 0x00400030
     mov     r10d, 0x00228001
+%ifdef SASS_SM120
+%ifdef KV_TILE_AHEAD
+    cmp     dword [kv_fp16], 0
+    je      .pgqa_q8_hmma_ready
+    mov     r10d, 0x0022a001           ; DW20: 160 registers for the staged tile
+.pgqa_q8_hmma_ready:
+%endif
+%endif
     call    patch_qmd_kernel
     jmp     .p_next
 
@@ -4302,6 +4338,14 @@ gpu_prefill_batch:
     mov     r8d, 0x34444000
     mov     r9d, 0x00400030
     mov     r10d, 0x00228001
+%ifdef SASS_SM120
+%ifdef KV_TILE_AHEAD
+    cmp     dword [kv_fp16], 0
+    je      .pgqa_f16_hmma_ready
+    mov     r10d, 0x0022a001           ; DW20: 160 registers for the staged tile
+.pgqa_f16_hmma_ready:
+%endif
+%endif
     call    patch_qmd_kernel
 
 .p_next:

@@ -1,10 +1,32 @@
-# Qwen3 token inference on ARMv8-A Linux
+# Qwen3 token inference on ARM64 Linux and macOS
 
 This single-threaded baseline runs greedy decoding on Q8_0 Qwen3
 `.asmbin` v1 and v2 models with tied or separate output weights.
 It takes pre-tokenized input and writes a single `GEN_TOKENS:` line to
 stderr. It stops before either model EOS token. Text tokenization,
-sampling, v3/v4 formats and optional ISA extensions are outside this target.
+sampling and v3 models are outside this target. The optional Q4 build
+also accepts Qwen3 v4 models with Q4_0 weights.
+
+## Optional Q4_0 inference
+
+Build with `Q4=1` for Qwen3 `.asmbin` v4. This build retains Q8_0 v1/v2
+support. A v4 file needs FP16 scales. The build accepts Q4_0 for any
+combination of QKV, O, gate/up and down projection groups and for a tied
+embedding/LM head. Untied heads stay Q8_0. Each Q4_0 input width must be
+a multiple of 64. Q4_K and Q1 are unsupported. The Q4 build uses
+single-token projections and cannot be combined with tiled prefill.
+
+```sh
+python3 scripts/export_weights.py --model-dir "$MODEL_DIR" --quant q4_0 --out model.asmbin
+make -C 01-qwen3-inference/arm64 Q4=1
+01-qwen3-inference/arm64/build/q4/asm-llm -m model.asmbin --tokens 1,2 -n 8 --print-tokens
+```
+
+With `DOTPROD=1 Q4=1` the binary is in `build/dotprod/q4/`.
+On an x86-64 host with the reference engine and cross tools described
+below, run `make -C 01-qwen3-inference/arm64 Q4=1 test-q4`. It generates
+four small models, compares all prefill logits and generated token IDs,
+and checks invalid headers and tensor bounds.
 
 ## Run on 64-bit Raspberry Pi OS
 
@@ -61,6 +83,67 @@ must fit the model context. Invalid input or a load failure exits with
 status 2. The loader maps the model read-only and sizes the KV cache
 for the requested context. Keep the model file unchanged while in use.
 
+## Optional four-token prefill
+
+Build with `PREFILL=1` to process up to four prompt positions per layer.
+Each projection packs each input once and applies the same tile of weight
+rows to all active positions. Q/K normalization, RoPE and attention run
+in position order so that no token can read a future KV entry. The final
+prompt position alone produces logits. Decode uses one active lane.
+
+The build reserves four copies of the per-token scratch buffers. The KV
+cache, attention scores, inverse frequencies and logits remain shared.
+The existing ARMv8-A and DotProd kernels keep their reduction order.
+
+```sh
+phase=01-qwen3-inference/arm64
+make -C "$phase" all build/test_logits
+make -C "$phase" PREFILL=1 smoke build/prefill/test_logits
+python3 "$phase/test_prefill.py" "$phase/build" "$phase/build/prefill"
+```
+
+These commands run natively on Linux AArch64. For emulation, insert
+`qemu-aarch64 -cpu cortex-a72` before the two directories in the last
+command. Adding `DOTPROD=1` places both builds under `build/dotprod/`.
+
+## Optional Arm DotProd build
+
+On AArch64 Linux with `asimddp` in `/proc/cpuinfo`, use `DOTPROD=1` to
+compute the Q8_0 integer dot products with `SDOT`. The FP32 accumulation
+order stays the same for both FP16 and FP32 weight scales.
+
+```sh
+make -C shared/arm64 DOTPROD=1 test
+make -C 01-qwen3-inference/arm64 DOTPROD=1 smoke
+01-qwen3-inference/arm64/build/dotprod/asm-llm -m model.asmbin --tokens 1,2 -n 8 --print-tokens
+```
+
+The choice is made at build time. The DotProd binary will fault on CPUs
+without the extension. The default `build/asm-llm` still targets ARMv8-A
+and works on Cortex-A72. Both builds can coexist. For the x86-64 tests
+below, adding `DOTPROD=1` to the ARM64 make command selects QEMU's
+`-cpu max` instead of `-cpu cortex-a72`.
+
+## Native macOS on Apple Silicon
+
+Use Xcode Command Line Tools on an arm64 Mac. The native target accepts
+the same pre-tokenized Qwen3 Q8_0 models and CLI as Linux. Run these
+commands from the repository root with Python 3 and NumPy available.
+
+```sh
+phase=01-qwen3-inference/arm64
+make -C "$phase" -f Makefile.macos smoke
+make -C "$phase" -f Makefile.macos DOTPROD=1 smoke
+"$phase/build/macos/asm-llm" -m model.asmbin --tokens 1,2 -n 8 --print-tokens
+```
+
+The optional DotProd executable is in `build/macos/dotprod/`. Both
+targets use the existing attention, transformer, math and matrix kernels.
+The Mach-O entry point receives argv from dyld. Apple’s linker requires
+libSystem for launch. The assembly calls Darwin directly for file I/O,
+memory mapping and exit. These system call numbers and the arm64 stat
+layout are platform-specific and may change with macOS releases.
+
 ## Compare with x86-64 on Linux
 
 Use an x86-64 host with NASM, GNU make, AArch64 binutils, qemu-user,
@@ -84,3 +167,22 @@ before greedy selection. Only the test executable includes this wrapper.
 It also checks early EOS, malformed headers, tensor
 and tokenizer bounds, and invalid command-line inputs. These fixtures
 require no model downloads.
+
+## Optional Linux workers
+
+Build with `THREADS=1` and pass `-t N` to use 1–16 threads including the
+caller. Omitting `-t` selects one thread. The two build options compose.
+
+```sh
+make -C 01-qwen3-inference/arm64 THREADS=1 test-threads
+make -C 01-qwen3-inference/arm64 THREADS=1 DOTPROD=1 test-threads
+01-qwen3-inference/arm64/build/threads/asm-llm -t 4 -m model.asmbin --tokens 1,2 -n 8 --print-tokens
+```
+
+With both options the executable is in `build/dotprod/threads/`.
+The caller quantizes the input once and partitions whole output rows.
+Projections with fewer than 32 rows per thread stay serial. Each worker
+uses a private 16 KiB stack and sleeps on a futex between bursts of work.
+The single-request process exits as a group, including on startup failure.
+Thread creation requires Linux clone support. Use fewer threads if the
+host is oversubscribed or memory bandwidth limits throughput.

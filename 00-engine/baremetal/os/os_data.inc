@@ -4,6 +4,8 @@
 ; Included from data.inc under %ifdef QWEN35_ENGINE. 100% PIC-safe!
 ; ============================================================================
 
+%include "gpu_strings.inc"
+
 ; ============================================================================
 ; 1. Chat Family Descriptors (os/chat_families.inc) - 48 bytes each, PIC-safe!
 ; ============================================================================
@@ -264,7 +266,7 @@ k_tab_f3_pre:    db 'F3:',0
 k_tab_f3_none:   db 'APP',0
 k_foc_chat:      db 'FOCUS:CHAT',0
 k_foc_app:       db 'FOCUS:APP ',0
-k_rhdr_hud:      db 'GPU HUD :: nvtop (RTX 3090 GA102)',0
+k_rhdr_hud:      db 'GPU HUD :: nvtop (', GPU_CARD, ' ', GPU_CHIP, ')',0
 k_rhdr_apps:     db 'APPS :: RAM-FS [1-9 / Enter]',0
 k_rhdr_app_pre:  db 'APP :: ',0
 k_rhdr_app_c:    db ' [C] ',0
@@ -347,7 +349,7 @@ k_q4_eff_low:    db 'Reasoning effort is set to low.',10,0
 k_q4_eff_high:   db 'Reasoning effort is set to high.',10,0
 k_q4_eff_xhigh:  db 'Reasoning effort is set to xhigh.',10,0
 k_agent_sys_prompt:
-db 'You are llm.asm, a self-evolving bare-metal OS running directly on RTX 3090 (Zero Linux).',10
+db 'You are llm.asm, a self-evolving bare-metal OS running directly on ', GPU_CARD, ' (Zero Linux).',10
 db 'Left pane = Chat. Right pane (464x664 px) = HUD / Apps / Live C App.',10
 db 'To call a tool, output ONLY:',10
 db '<tool_call>',10
@@ -473,7 +475,7 @@ k_io_port:         db '","port":8080,"apps":[',0
 
 ; TUI OS interactive strings & commands
 k_os_ban0:         db 'llm.asm OS :: ',0
-k_os_ban1:         db ' Online (RTX 3090)',10,0
+k_os_ban1:         db ' Online (', GPU_CARD, ')',10,0
 k_os_ban2:         db 'Self-Evolving Ring-0 OS | 64K FP16 KV | C Compiler | TAB:Focus F1-F3:Pane',10,0
 k_os_smoke:        db 'Explain in two short sentences what a GPU is.',0
 k_os_you:          db 'You> ',0
@@ -511,7 +513,7 @@ k_os_st_2:         db ' | ctx=',0
 k_os_st_3:         db ' | layers=',0
 k_os_st_4:         db ' | experts=',0
 k_os_help:         db 'Keys: TAB/Ctrl+W (focus) F1(HUD) F2(Apps) F3(App) ESC(Chat) [live during gen!]',10
-                   db 'Cmds: /reset /clear /effort off|low|high|xhigh /think /tools /httptools on|off /apps /hud /focus /stats /net /shell /reboot /shutdown',10,0
+                   db 'Cmds: /reset /clear /effort off|low|high|xhigh /think /font small|medium|large /tools /httptools on|off /apps /hud /focus /stats /net /shell /reboot /shutdown',10,0
 
 k_os_c_reset:      db '/reset',0
 k_os_c_clear:      db '/clear',0
@@ -526,6 +528,11 @@ k_os_http_off:     db '/httptools off',0
 k_os_c_tools:      db '/tools',0
 k_os_c_apps:       db '/apps',0
 k_os_c_hud:        db '/hud',0
+k_os_c_font:       db '/font',0
+k_os_font_small:   db 'small',0
+k_os_font_medium:  db 'medium',0
+k_os_font_large:   db 'large',0
+k_os_font_usage:   db 'Usage: /font small|medium|large  (small 8x8, medium 8x16, large 16x16)',10,0
 k_os_c_focus:      db '/focus',0
 k_os_c_stats:      db '/stats',0
 k_os_c_net:        db '/net',0

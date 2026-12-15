@@ -23,7 +23,7 @@ $(BUILD)/decode_quant.inc: base_kernels/kernels_q4k_dp4a_sm86.asm Makefile | $(B
 # P20: the dense pack's SM120 k_swiglu_quant_q8_batch, included by kernels_sm120_prefill.asm only.
 $(BUILD)/swiglu_q8.inc: $(BASE)/kernels_prefill_sm86.asm Makefile | $(BUILD)
 	awk '/^; PREFILL KERNEL / { keep = ($$4 == "4:") } keep { if ($$0 == "align 256") print "KERNEL_ALIGN"; else print; if ($$0 ~ /^k_[a-z0-9_]*:$$/) print "    L2_ENTRY" }' $< > $@
-$(BUILD)/kernels.o: kernels.asm $(BUILD)/sass.flags $(BUILD)/swiglu_q8.inc $(BUILD)/decode_quant.inc kernels_dp4a.asm $(BUILD)/q8_imma.inc kernels_decode.asm kernels_prefill.asm kernels_attention.asm kernels_qwen4.asm kernels_sm120_prefill.asm kernels_sm120_decode.asm sass_qwen35_ext.inc p20_flags.inc $(BASE)/sass_sm86.inc | $(BUILD)
+$(BUILD)/kernels.o: kernels.asm $(BUILD)/sass.flags $(BUILD)/swiglu_q8.inc $(BUILD)/decode_quant.inc kernels_dp4a.asm $(BUILD)/q8_imma.inc kernels_decode.asm conv4_output.inc kernels_prefill.asm kernels_attention.asm kernels_qwen4.asm kernels_sm120_prefill.asm kernels_sm120_decode.asm sass_qwen35_ext.inc p20_flags.inc $(BASE)/sass_sm86.inc | $(BUILD)
 	$(ASM) -o $@ $<
 $(BUILD)/nvrm.o: $(BASE)/nvrm.asm $(BUILD)/sass.flags $(BASE)/nvrm_consts.inc $(BASE)/qmd_v5_table.inc | $(BUILD)
 	$(ASM) -o $@ $<
@@ -59,8 +59,19 @@ test-prefill-ref:
 	python3 tests/test_delta_wy.py
 	python3 tests/sim_moe_hmma_sm120.py
 
+# Requires NumPy and nvdisasm, but no GPU.
+.PHONY: test-wy-tail
+test-wy-tail: wy_dir = $(BUILD)/wy-tail
+test-wy-tail:
+	$(MAKE) BUILD=$(wy_dir) SASS_DEFINES="-DSASS_SM120 -DWY_MASK_TAIL" all
+	objcopy -O binary -j .rodata $(wy_dir)/kernels.o $(wy_dir)/k.bin
+	$(DISASM) -b SM120 -raw $(wy_dir)/k.bin > $(wy_dir)/k.dis
+	nm -n $(wy_dir)/kernels.o > $(wy_dir)/k.syms
+	python3 -B tests/test_delta_wy.py $(wy_dir)
+	python3 -B tests/check_p20_prefill.py $(wy_dir) ab
+
 .PHONY: test-pdl
-$(BUILD)/libpdl_test.so: tests/native_pdl_test.asm host_pdl.inc | $(BUILD)
+$(BUILD)/libpdl_test.so: tests/native_pdl_test.asm host_pdl.inc pdl_whitelist.inc | $(BUILD)
 	nasm -Werror -f elf64 -I./ $< -o $(BUILD)/native_pdl_test.o
 	ld -shared -Bsymbolic -z noexecstack -o $@ $(BUILD)/native_pdl_test.o
 

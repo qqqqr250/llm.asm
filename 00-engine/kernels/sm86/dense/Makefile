@@ -26,7 +26,7 @@ OBJS := \
 	$(BUILD)/pretok.o \
 	$(BUILD)/math.o
 
-.PHONY: all clean test-hello test-gguf-cpu test-sampling test-audit test-f16-sse2 test-sse2-parity test-sse2-westmere verify-sse2 test-prefill-repeat test-fusion test-splitk FORCE
+.PHONY: all clean test-hello test-gguf-cpu test-sampling test-prompt-file test-audit test-f16-sse2 test-sse2-parity test-sse2-westmere verify-sse2 test-prefill-repeat test-fusion test-splitk FORCE
 
 all: $(BUILD)/asm-llm-gpu
 
@@ -59,7 +59,7 @@ $(BUILD)/tokenizer_gguf.o: tokenizer_gguf.asm pretokenizer.inc unicode_categorie
 $(BUILD)/gpu_model.o: gpu_model.asm $(BUILD)/sass.flags $(BUILD)/isa.flags gguf_consts.inc nvrm_consts.inc $(SHARED)/constants.inc | $(BUILD)
 	$(NASM) $(NASMFLAGS) -o $@ $<
 
-$(BUILD)/main.o: main.asm $(BUILD)/sass.flags $(BUILD)/isa.flags chat_io.inc $(SHARED)/constants.inc | $(BUILD)
+$(BUILD)/main.o: main.asm $(BUILD)/sass.flags $(BUILD)/isa.flags prompt_file.inc chat_io.inc $(SHARED)/constants.inc | $(BUILD)
 	$(NASM) $(NASMFLAGS) -o $@ $<
 
 $(BUILD)/syscalls.o: $(SHARED)/syscalls.asm $(SHARED)/constants.inc $(BUILD)/isa.flags | $(BUILD)
@@ -90,6 +90,13 @@ test-gguf-cpu: $(BUILD)/test_gguf_loader
 test-sampling: $(BUILD)/sampling.o $(BUILD)/math.o $(BUILD)/syscalls.o
 	$(LD) -shared -Bsymbolic -z noexecstack -o $(BUILD)/test-sampling.so $^
 	python3 test_sampling.py $(BUILD)/test-sampling.so
+
+$(BUILD)/test_prompt_file.o: test_prompt_file.asm prompt_file.inc $(SHARED)/constants.inc $(BUILD)/isa.flags | $(BUILD)
+	$(NASM) $(NASMFLAGS) -o $@ $<
+
+test-prompt-file: $(BUILD)/test_prompt_file.o $(BUILD)/syscalls.o $(BUILD)/asm-llm-gpu
+	$(LD) -shared -Bsymbolic -z noexecstack -o $(BUILD)/test-prompt-file.so $(BUILD)/test_prompt_file.o $(BUILD)/syscalls.o
+	python3 test_prompt_file.py $(BUILD)/test-prompt-file.so $(BUILD)/asm-llm-gpu
 
 test-audit:
 	python3 test_audit_sass.py
@@ -162,6 +169,16 @@ test-splitk: $(BUILD)/nvrm.o $(BUILD)/kernels_sm86.o $(BUILD)/syscalls.o | $(BUI
 	$(NASM) $(NASMFLAGS) -o $(BUILD)/test_splitk.o test_splitk.asm
 	$(LD) $(LDFLAGS) -o $(BUILD)/test_splitk $(BUILD)/nvrm.o $(BUILD)/kernels_sm86.o $(BUILD)/syscalls.o $(BUILD)/test_splitk.o
 	$(BUILD)/test_splitk $(GPU)
+
+# Offline SM120 decode comparison (NumPy and nvdisasm, no GPU).
+.PHONY: test-rms-pack
+test-rms-pack: pack_dir = $(BUILD)/rms-pack
+test-rms-pack:
+	$(MAKE) BUILD=$(pack_dir) SASS_DEFINES="-DSASS_SM120 -DRMS_PACK_1024" all
+	objcopy -O binary -j .rodata $(pack_dir)/kernels_sm86.o $(pack_dir)/k.bin
+	nvdisasm -b SM120 -raw $(pack_dir)/k.bin > $(pack_dir)/k.dis
+	nm -n $(pack_dir)/kernels_sm86.o > $(pack_dir)/k.nm
+	python3 -B check_rms_pack.py $(pack_dir)/k.dis $(pack_dir)/k.nm
 
 clean:
 	rm -rf $(BUILD)

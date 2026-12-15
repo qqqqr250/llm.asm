@@ -19,6 +19,23 @@ permissions:
   contents: read
 
 jobs:
+  macos-arm64:
+    name: Phase 1 native Apple Silicon
+    runs-on: macos-15
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - name: Check Q8_0 and DotProd with the recorded x86-64 results
+        run: |
+          test "$(uname -m)" = arm64
+          python3 -m venv "$RUNNER_TEMP/arm64"
+          source "$RUNNER_TEMP/arm64/bin/activate"
+          python3 -m pip install numpy
+          phase=01-qwen3-inference/arm64
+          make -C "$phase" -f Makefile.macos smoke build/macos/test_logits
+          make -C "$phase" -f Makefile.macos DOTPROD=1 smoke build/macos/dotprod/test_logits
+          otool -L "$phase/build/macos/asm-llm"
+
   arm64-kernels:
     name: ARMv8-A math and Q8_0 (Cortex-A72, QEMU)
     runs-on: ubuntu-latest
@@ -57,8 +74,25 @@ jobs:
         run: |
           make inference
           python3 scripts/test_export.py --work build/export-test --engine build/asm-llm
+      - name: Compare Q4_0 models with the x86-64 reference
+        run: |
+          make -C 01-qwen3-inference/arm64 Q4=1 test-q4
+          make -C 01-qwen3-inference/arm64 Q4=1 DOTPROD=1 test-q4
       - name: Compare token IDs and check input bounds
         run: make -C 01-qwen3-inference/arm64 test
+      - name: Check four-token prefill against serial ARM and x86-64
+        run: |
+          phase=01-qwen3-inference/arm64
+          make -C "$phase" PREFILL=1 test
+          python3 "$phase/test_prefill.py" qemu-aarch64 -cpu cortex-a72 "$phase/build" "$phase/build/prefill"
+      - name: Check optional ARM DotProd kernels and inference (QEMU max)
+        run: |
+          make -C shared/arm64 DOTPROD=1 test
+          make -C 01-qwen3-inference/arm64 DOTPROD=1 test
+          aarch64-linux-gnu-objdump -d 01-qwen3-inference/arm64/build/dotprod/asm-llm | grep -w sdot
+
+      - name: Check Linux worker counts and bit-exact results
+        run: make -C 01-qwen3-inference/arm64 THREADS=1 test-threads
 
   arm64-baremetal:
     name: Phase 2 ARMv8-A bare-metal token parity (Cortex-A72, QEMU)
@@ -84,7 +118,9 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends nasm binutils qemu-system-x86 ipxe-qemu ovmf xorriso mtools dosfstools gdisk python3-numpy
       - name: Build static Linux targets and verify SM86 kernels
-        run: make -C 00-engine verify-static verify-sass
+        run: |
+          make -C 00-engine verify-static verify-sass
+          make -C 00-engine/kernels/sm86/dense test-prompt-file
       - name: Build static Linux targets and verify Volta SM70 kernels and CPU tests
         run: |
           make -C 00-engine TARGET=nvidia-gv100 TARGET_BIN=bin/nvidia-gv100 verify-static verify-sass
@@ -125,6 +161,12 @@ jobs:
       - name: Build and binary-audit the S9 M3 engine EFI
         working-directory: 00-engine/baremetal
         run: make m3hw-audit
+      - name: Build and binary-audit the S9 M5 qwen35-moe engine EFI and blob
+        working-directory: 00-engine/baremetal
+        run: make m5hw-audit
+      - name: Boot M5 qwen35-moe simulator in QEMU/OVMF and verify VRAM QMDs + HTTP completion
+        working-directory: 00-engine/baremetal
+        run: make m5sim-test
       - name: Run GB202 engine HAL QEMU/OVMF test (ehsim)
         working-directory: 00-engine/baremetal
         run: make ehsim-test
@@ -244,7 +286,30 @@ jobs:
       - name: Build the gfx1032 engine and test programs
         run: make -C 00-engine/kernels/gfx1032
       - name: Check the RDNA2 kernel encodings against llvm-mc
-        run: make -C 00-engine/kernels/gfx1032 verify-isa
+        run: |
+          make -C 00-engine/kernels/gfx1032 verify-isa
+          python3 00-engine/kernels/sm86/dense/test_prompt_file.py - 00-engine/kernels/gfx1032/build/asm-llm-rdna2
+
+  # Build the RX 7900 XTX (gfx1100) amdkfd engine and its test programs, and check
+  # every hand-encoded RDNA3 kernel byte for byte against llvm-mc. No GPU needed:
+  # nothing here opens /dev/kfd.
+  engine-gfx1100:
+    name: 00-engine gfx1100 (RX 7900 XTX) build and llvm-mc ISA check
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends nasm binutils llvm python3
+          llvm-mc --version
+      - name: Build the gfx1100 engine and test programs
+        run: make -C 00-engine/kernels/gfx1100
+      - name: Check the RDNA3 kernel encodings against llvm-mc
+        run: |
+          make -C 00-engine/kernels/gfx1100 verify-isa
+          python3 00-engine/kernels/sm86/dense/test_prompt_file.py - 00-engine/kernels/gfx1100/build/asm-llm-rdna3
 
   # Fuzz the untrusted on-wire parsers (HTTP headers, chat JSON, DHCP options, and the 02 network
   # stack's frames and DHCP messages) with a
@@ -296,6 +361,7 @@ jobs:
         run: |
           sudo apt-get install -y --no-install-recommends python3-numpy
           python3 scripts/test_math.py
+          python3 scripts/test_sampling_cdf.py
           make test-q4
           make test-q8r
       - name: Kernel is a valid Multiboot 1 image
@@ -306,6 +372,8 @@ jobs:
           echo "multiboot headers OK"
       - name: --tokens bounds vs synthetic tiny model (no HF)
         run: bash scripts/test_tokens_bounds.sh
+      - name: Bench comparison harness (stub binaries, no model needed)
+        run: bash scripts/tests/bench_compare_test.sh
       - name: Boot and exercise Phase 6 in QEMU (no model)
         run: make -C 06-zero-app-os smoke
 

@@ -197,6 +197,7 @@ m2_grctx_mem:   resb M2_GRCTX_MEM_BYTES
 background:     resd 1
 scroll_top:     resd 1
 font_scale:     resb 1
+chat_font:      resb 1                  ; CHAT_FONT_* (console.inc), 0 = small
 ps2_shift:      resb 1
 m3_think_mode:  resb 1
 ps2_e0:         resb 1
@@ -282,6 +283,8 @@ q35_bio_handles: resq 1
 q35_gguf_pa:    resq 1
 q35_gguf_size:  resq 1
 q35_gguf_off:   resq 1
+Q35_MODEL_NAME_MAX equ 63
+q35_model_name: resb Q35_MODEL_NAME_MAX+1   ; general.name of the loaded GGUF, for /v1/models
 q35_ple_pa:     resq 1
 q35_ple_size:   resq 1
 q35_ple_off:    resq 1

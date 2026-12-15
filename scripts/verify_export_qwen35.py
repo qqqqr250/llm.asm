@@ -51,6 +51,7 @@ check(not any(hdr[216:256]), "reserved header bytes 216..255 nonzero")
 cfg = json.load(open(os.path.join(hf_dir, "config.json")))
 cfgj = cfg.get("text_config", cfg)
 tied = bool(cfg.get("tie_word_embeddings", cfgj.get("tie_word_embeddings", True)))  # as export_weights.py
+gate = bool(cfgj.get("attn_output_gate", True))
 Hk, Hv = cfgj["linear_num_key_heads"], cfgj["linear_num_value_heads"]
 Dk, Dv = cfgj["linear_key_head_dim"], cfgj["linear_value_head_dim"]
 ck = Checkpoint(hf_dir)
@@ -65,11 +66,11 @@ check((dim, ff, L, nh, nkv, hd) == (cfgj["hidden_size"], cfgj["intermediate_size
 types = cfgj["layer_types"]
 check(H["type_mask"] == sum(1 << l for l, t in enumerate(types) if t == "linear_attention"), "layer_type_mask")
 rot = int(cfgj["head_dim"] * cfgj.get("rope_parameters", {}).get("partial_rotary_factor", 1.0))
-check(H["rot"] == rot and H["flags2"] & ~4 == 3 and H["conv_k"] == cfgj["linear_conv_kernel_dim"]
+check(H["rot"] == rot and H["flags2"] & ~4 == (2 | int(gate)) and H["conv_k"] == cfgj["linear_conv_kernel_dim"]
       and (H["n_lk"], H["n_lv"], H["lk"], H["lv"]) == (Hk, Hv, Dk, Dv), "linear/rotary header fields vs config")
-check(H["flags"] & 4 and bool(H["flags"] & 1) == tied and (H["off_lm_head"] == 0) == tied,
-      f"flags fp16 scales, tied flag and lm_head offset vs tie_word_embeddings={tied}")
-SB = 2  # fp16 scales
+check(bool(H["flags"] & 1) == tied and (H["off_lm_head"] == 0) == tied,
+      f"tied flag and lm_head offset vs tie_word_embeddings={tied}")
+SB = 2 if H["flags"] & 4 else 4
 rowb = lambda K: K + (K // 32) * SB
 rowb4 = lambda K: K // 2 + K // 16  # Q4_0: packed nibbles + fp16 scales
 
@@ -115,18 +116,22 @@ def q8_compare(cls, off, mats_fn, M, K, name, q4=False):
         r1 = min(M, r0 + 4096)
         raw = np.asarray(mm[off + r0 * rowb(K): off + r1 * rowb(K)]).reshape(r1 - r0, rowb(K))
         q = raw[:, :K].view(np.int8).reshape(r1 - r0, nb, 32).astype(np.float32)
-        sc = raw[:, K:].copy().view("<f2").astype(np.float32).reshape(r1 - r0, nb)
+        sc = raw[:, K:].copy().view("<f2" if SB == 2 else "<f4").astype(np.float32).reshape(r1 - r0, nb)
         deq = q * sc[:, :, None]
         w = mats_fn(r0, r1).reshape(r1 - r0, nb, 32)
         err = np.abs(deq - w)
         amax = np.abs(w).max(-1)
         step = amax / 127.0
-        ok = amax >= 1e-5  # blocks below are fp16-scale-underflow territory (|err| <= amax <= 1e-5): counted, not scored
+        ok = amax >= 1e-5 if SB == 2 else amax > 0
+        # FP16 scale underflow can erase a whole tiny block. Keep the
+        # absolute bound, but do not treat its 100% relative loss as a
+        # failure of the one-percent test for representable blocks.
+        check(np.all(err.max(-1)[~ok] <= amax[~ok]), f"{name}: tiny-block absolute error exceeds amax")
         tiny[0] += int(((amax > 0) & ~ok).sum())
         mx_abs = max(mx_abs, float(err.max()))
         if ok.any():
             mx_steps = max(mx_steps, float((err.max(-1)[ok] / step[ok]).max()))
-        num += float((err.astype(np.float64) ** 2).sum()); den += float((w.astype(np.float64) ** 2).sum())
+        num += float((err[ok].astype(np.float64) ** 2).sum()); den += float((w[ok].astype(np.float64) ** 2).sum())
     rec(cls, max_abs=mx_abs, max_steps=mx_steps, rel=(num / max(den, 1e-30)) ** 0.5)
     stats[cls]["tiny"] = stats[cls].get("tiny", 0) + tiny[0]
 
@@ -174,14 +179,17 @@ for l in range(L):
     q8_compare("mlp_down", s[5], lambda a, b: hf(p + "mlp.down_proj.weight", a, b), dim, ff, f"L{l}.down", q4(5))
     if not lin:
         a = p + "self_attn."
-        qg = hf(a + "q_proj.weight").reshape(nh, 2, hd, dim)  # HF per-head [q_h | gate_h]
-        qrows, grows = qg[:, 0].reshape(nh * hd, dim), qg[:, 1].reshape(nh * hd, dim)
+        qrows = hf(a + "q_proj.weight")
+        if gate:
+            qg = qrows.reshape(nh, 2, hd, dim)  # HF per-head [q_h | gate_h]
+            qrows, grows = qg[:, 0].reshape(nh * hd, dim), qg[:, 1].reshape(nh * hd, dim)
         QD, KD = nh * hd, nkv * hd
         r2 = rb(2, dim)
         q8_compare("attn_q", s[2], lambda x, y: qrows[x:y], QD, dim, f"L{l}.q", q4(2))
         q8_compare("attn_k", s[2] + QD * r2, lambda x, y: hf(a + "k_proj.weight", x, y), KD, dim, f"L{l}.k", q4(2))
         q8_compare("attn_v", s[2] + (QD + KD) * r2, lambda x, y: hf(a + "v_proj.weight", x, y), KD, dim, f"L{l}.v", q4(2))
-        q8_compare("attn_gate", s[2] + (QD + 2 * KD) * r2, lambda x, y: grows[x:y], QD, dim, f"L{l}.gate_out", q4(2))
+        if gate:
+            q8_compare("attn_gate", s[2] + (QD + 2 * KD) * r2, lambda x, y: grows[x:y], QD, dim, f"L{l}.gate_out", q4(2))
         q8_compare("attn_o", s[3], lambda x, y: hf(a + "o_proj.weight", x, y), dim, nh * hd, f"L{l}.o", q4(3))
         f32_compare("q/k_norm(1+w)", s[6], hf(a + "q_norm.weight") + 1.0, f"L{l}.q_norm")
         f32_compare("q/k_norm(1+w)", s[7], hf(a + "k_norm.weight") + 1.0, f"L{l}.k_norm")
@@ -220,7 +228,9 @@ tj = json.load(open(tok_json))
 vcb = tj["model"]["vocab"]; merges = tj["model"]["merges"]
 bad = 0
 rng = np.random.default_rng(0)
-ranks = list(range(min(3000, len(merges)))) + list(rng.integers(0, len(merges), 20000))
+ranks = list(range(min(3000, len(merges))))
+if merges:
+    ranks += list(rng.integers(0, len(merges), 20000))
 for rank in ranks:
     a_, b_ = merges[rank].split(" ") if isinstance(merges[rank], str) else merges[rank]
     key = (vcb[a_] << 32) | vcb[b_]

@@ -172,6 +172,9 @@ extern write_cstr
 extern write_u64
 extern write_f64_2dp
 extern write_hex64_raw
+extern pci_scan_start
+extern pci_scan_next
+extern pci_class
 
 %if SSE2
 %include "sse2_compat.inc"
@@ -966,6 +969,10 @@ kernel_main:
     test    eax, eax
     jnz     .repl_loop
 %endif
+    mov     rdi, r12                    ; /pci: list the PCI functions
+    call    pci_cmd
+    test    eax, eax
+    jnz     .repl_loop
 
     ; /more - continue a reply that was cut at max_tokens
 .chk_more:
@@ -1625,6 +1632,9 @@ run_inference:
     mov     dword [rsp + 4], 0          ; kv_pool_exhausted = 0
     xor     r15d, r15d                  ; n_gen = 0
     mov     rbx, [rel opt_max_tok]
+    mov     ecx, MAX_GEN_TOKENS         ; capacity of CTX_BUF_GEN
+    cmp     rbx, rcx
+    cmova   rbx, rcx
 .decode_lp:
     call    check_reboot_key            ; Ctrl-R / BREAK works mid-generation
     cmp     r15, rbx
@@ -3236,6 +3246,13 @@ parse_cmdline:
     jz      .chk_ctx
     lea     rdi, [rel cmd_val_buf]
     call    parse_u64
+    test    rax, rax
+    jnz     .max_tok_lo_ok
+    mov     eax, 1
+.max_tok_lo_ok:
+    mov     ecx, MAX_GEN_TOKENS         ; capacity of CTX_BUF_GEN
+    cmp     rax, rcx
+    cmova   rax, rcx
     mov     [rel opt_max_tok], rax
     jmp     .tok_lp
 
@@ -3453,6 +3470,8 @@ parse_cmdline:
 ; ============================================================================
 ; Read-Only Strings & Constants
 ; ============================================================================
+%include "pcicmd.inc"
+
 section .rodata
 align 4
 f_samp_temp_min: dd 0.01                ; SAMP_TEMP_MIN: lower temps are greedy
@@ -3521,7 +3540,8 @@ msg_repl_help:  db "Interactive Bare-Metal Chat (/status, /tokens"
                 db "Sampling: /temp [F]  /greedy  /top_p [F]  /top_k [N]  /seed [N]  /max [N]", 10
                 db "/system [text|clear] (applied when a conversation starts)  /stats  /ctx", 10
                 db "/clear asks for confirmation; /reset clears at once. Up/Down recall previous lines.", 10
-                db "Ctrl-R or a serial BREAK reboots at any time, even mid-generation", 10, 0
+                db "Ctrl-R or a serial BREAK reboots at any time, even mid-generation", 10
+                db "/pci lists the PCI devices (network controllers are marked)", 10, 0
 msg_repl_prompt: db 10, "asm-llm> ", 0
 cmd_greedy:     db "/greedy", 0
 cmd_stats:      db "/stats", 0
@@ -3689,6 +3709,7 @@ completion_commands:
     dq cmd_more, 5
     dq cmd_new, 4
     dq cmd_nothink, 8
+    dq cmd_pci, 4
     dq cmd_quit, 5
     dq cmd_reboot, 7
     dq cmd_reset, 6

@@ -54,7 +54,7 @@ PROMPT = b'asm-llm> '
 BS = b'\x08 \x08'
 UP, DOWN = b'\x1b[A', b'\x1b[B'
 COMMANDS = ('/apt /bench /clear /clock /cryptotest /ctx /disks /fetch /greedy '
-            '/halt /help /install /max /more /new /nothink /quit /reboot '
+            '/halt /help /install /max /more /new /nothink /pci /quit /reboot '
             '/reset /seed /stats /status /system /temp /think /tokens '
             '/top_k /top_p /turbo').split()
 

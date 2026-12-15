@@ -4,14 +4,21 @@
 ; Linked at fixed VA 0x400000 alongside unmodified qwen35-moe kernels.o,
 ; math.o, and tokenizer.o. Pure model engine driver: parses GGUF (reading
 ; general.name & general.architecture dynamically), auto-sizes 64K FP16 KV,
-; uploads weights to RTX 3090 GDDR6X, populates BOOTX64.EFI's model-agnostic
+; uploads weights to GPU GDDR6X, populates BOOTX64.EFI's model-agnostic
 ; hal/llm_ops.inc vtable, and hands control to os_main_run!
 ; ============================================================================
 
 bits 64
 default rel
 
+%include "../gpu_strings.inc"   ; GPU_CARD etc., per TARGET_DEFINES
+
 %define CHUNK 512
+; Prefill runs in steps of at most BM_PREFILL_STEP tokens (buffers stay CHUNK
+; sized). The SM86 prefill kernels give run-to-run different (wrong) results when
+; one forward call holds more than 128 rows, which corrupted the KV cache for
+; long inputs such as the ~1K-token system prompt after /clear.
+%define BM_PREFILL_STEP 128
 %define BAREMETAL_BRIDGE 1
 %include "nvrm_consts.inc"
 
@@ -42,7 +49,7 @@ extern k_argmax_fast_p1,k_argmax_fast_p2,k_vec_add_128,k_moe_router_topk_256
 extern k_gemm_imma_16x16_sk4_q8_0
 extern k_q8_planar
 extern k_quant_q8_batch,k_gemm_imma_q8_0,k_gemm_imma_64x128_q8_0
-extern k_gemm_q8_0_hmma_sm86,k_gemm_f32_hmma_sm86,k_gemm_q5k_hmma_sm86,k_gemm_q6k_hmma_sm86,k_gemm_bf16_hmma_sm86
+extern k_gemm_q8_0_hmma_sm86,k_gemm_f32_hmma_sm86,k_gemm_q4k_hmma_sm86,k_gemm_q5k_hmma_sm86,k_gemm_q6k_hmma_sm86,k_gemm_bf16_hmma_sm86
 extern k_attn_gate_256_stripes,k_attn_merge_stripes
 extern k_moe_bucket_512,k_moe_grouped_q4k_hmma,k_moe_grouped_q5k_gu_hmma,k_moe_grouped_iq4xs_hmma,k_moe_grouped_q5k_hmma,k_moe_grouped_q4k_down_hmma,k_moe_scatter_add
 extern k_moe_bucket_p1_cnt,k_moe_bucket_p2_scan,k_moe_bucket_p3_scatter
@@ -664,7 +671,7 @@ bm_prefill_ids:
     mov rdx,[bm_chunk_rem]
     test rdx,rdx
     jz .done
-    mov eax,CHUNK
+    mov eax,BM_PREFILL_STEP
     cmp rdx,rax
     cmova rdx,rax
     mov [bm_chunk_sz],rdx
@@ -864,9 +871,9 @@ k_tok_tr_close: db '</tool_response>'
 newline:        db 10,0
 k_bm_open:      db 'M3-Engine: Parsing GGUF v3 header in RAM...',10,0
 k_bm_init:      db 'M3-Engine: Building graph geometry & BPE tokenizer...',10,0
-k_bm_upload:    db 'M3-Engine: Uploading weights -> RTX 3090 GDDR6X via 0xC7B5 DMA...',10,0
+k_bm_upload:    db 'M3-Engine: Uploading weights -> ', GPU_CARD, ' GDDR6X via 0xC7B5 DMA...',10,0
 k_bm_alloc:     db 'M3-Engine: Packing IMMA Q8 views, DeltaNet/KV states & decode graph...',10,0
-k_bm_ready:     db '*** BARE-METAL LLM ENGINE READY ON REAL RTX 3090 (ZERO LINUX!) ***',10,0
+k_bm_ready:     db '*** BARE-METAL LLM ENGINE READY ON REAL ', GPU_CARD, ' (ZERO LINUX!) ***',10,0
 
 section .bss
 bm_env_ptr:     resq 1

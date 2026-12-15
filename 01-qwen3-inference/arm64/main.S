@@ -5,8 +5,13 @@
     .text
 
 .macro address reg, sym
+    .ifdef DARWIN
+    adrp    \reg, \sym@PAGE
+    add     \reg, \reg, \sym@PAGEOFF
+    .else
     adrp    \reg, \sym
     add     \reg, \reg, :lo12:\sym
+    .endif
 .endm
 
 .macro match name, target
@@ -22,13 +27,22 @@
 .endm
 
     .ifndef BAREMETAL
+    .ifdef DARWIN
+    .globl _main
+_main:
+    add     x19, x1, #8                 /* dyld passes argc, argv */
+    .else
     .globl _start
 _start:
     add     x19, sp, #16                /* argv + 1 */
+    .endif
     mov     x20, xzr                    /* model path */
     mov     x21, xzr                    /* prompt CSV */
     mov     x22, xzr                    /* generation limit */
     mov     x23, xzr                    /* --print-tokens */
+    .ifdef THREADS
+    mov     x26, xzr
+    .endif
 .Largs:
     ldr     x0, [x19]
     cbz     x0, .Lparsed
@@ -38,7 +52,22 @@ _start:
     match   model_opt, .Lmodel
     match   token_opt, .Ltokens
     match   count_opt, .Lcount
+    .ifdef THREADS
+    match   threads_opt, .Lthreads
+    .endif
     b       .Lusage
+    .ifdef THREADS
+.Lthreads:
+    cbnz    x26, .Lusage
+    ldr     x0, [x19, #8]
+    bl      decimal
+    cbnz    w2, .Lusage
+    cbz     x1, .Lusage
+    cmp     x1, #MAX_THREADS
+    b.hi    .Lusage
+    mov     x26, x1
+    b       .Lnext
+    .endif
 .Lprint:
     cbnz    x23, .Lusage
     mov     x23, #1
@@ -114,11 +143,29 @@ decode:
     cmp     x25, x23
     b.lo    .Lvalidate
 
+    .ifdef THREADS
+    mov     x0, x26
+    bl      start_workers
+    cbz     x0, .Lready
+    address x1, worker_error
+    b       .Lreport
+.Lready:
+    .endif
     mov     x25, xzr                    /* position */
 .Lprefill:
+    .ifdef PREFILL
+    add     x0, x19, x25, lsl #2
+    mov     x1, x25
+    sub     x3, x23, x25
+    mov     x4, #PREFILL_WIDTH
+    cmp     x3, x4
+    csel    x3, x3, x4, lo
+    add     x25, x25, x3
+    .else
     ldr     w0, [x19, x25, lsl #2]
     mov     x1, x25
     add     x25, x25, #1
+    .endif
     cmp     x25, x23
     cset    x2, eq
     bl      transformer_forward
@@ -132,7 +179,11 @@ decode:
 .Lpredict:
     ldr     x0, [x20, #CTX_BUF_LOGITS]
     mov     x1, x24
+    .ifdef DARWIN_TEST_LOGITS
+    bl      __wrap_argmax_f32
+    .else
     bl      argmax_f32
+    .endif
     mov     x27, x0
     ldr     x8, [x20, #CTX_EOS_1]
     cmp     x27, x8
@@ -153,7 +204,13 @@ decode:
     add     x26, x26, #1
     cmp     x26, x22
     b.hs    .Ldone
+    .ifdef PREFILL
+    str     w27, [x19]                  /* prompt storage is now free */
+    mov     x0, x19
+    mov     x3, #1
+    .else
     mov     x0, x27
+    .endif
     mov     x1, x25
     mov     x2, #1
     bl      transformer_forward
@@ -207,11 +264,20 @@ decimal:
     .ifdef BAREMETAL
     b       poweroff
     .else
+    .ifdef DARWIN
+    mov     x16, #SYS_exit
+    svc     #0x80
+    .else
     mov     x8, #SYS_exit
     svc     #0
     .endif
+    .endif
 
+    .ifdef DARWIN
+    .const
+    .else
     .section .rodata
+    .endif
     .ifndef BAREMETAL
 model_opt:  .asciz "-m"
 token_opt:  .asciz "--tokens"
@@ -224,7 +290,13 @@ newline:    .asciz "\n"
     .ifdef BAREMETAL
 usage:      .asciz "error: invalid token CSV or generation count\n"
     .else
+    .ifdef THREADS
+threads_opt: .asciz "-t"
+worker_error: .asciz "error: cannot create worker thread\n"
+usage:      .asciz "usage: asm-llm [-t 1..16] -m MODEL --tokens ID[,ID...] -n COUNT --print-tokens\n"
+    .else
 usage:      .asciz "usage: asm-llm -m MODEL --tokens ID[,ID...] -n COUNT --print-tokens\n"
+    .endif
     .endif
 bounds:     .asciz "error: token or context outside model bounds\n"
 load_error: .asciz "error: failed to load .asmbin model\n"
