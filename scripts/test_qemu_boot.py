@@ -14,6 +14,9 @@ QEMU boot smoke test for the asm-llm bare-metal OS (Phase 2), driven over serial
              lease and check the /net output.
   tlog     : TLOG=1 NET=1 kernel (--kernel build/asm-llm-os-tlog-net.elf): the same card, and
              /tlog send, /tlog load against tools/tokhost.py running here; checks the stored blob.
+  model    : boot a synthetic fake model on an e1000 card with QEMU user-mode networking, then
+             /model download a second synthetic model over HTTP from a host server, reject a
+             non-model file, and /model boot back to the boot model.
 
 Boots either -kernel/-initrd (default) or a GRUB ISO (--iso). Uses KVM when
 available (--accel kvm, -cpu host), TCG (--accel tcg, -cpu max; very slow),
@@ -70,10 +73,11 @@ def build_cmd(a):
             cmd += ["-append", f'prompt="{a.prompt}" max_tokens={a.max_tokens} think=0 shutdown=1{raw}']
         elif a.mode in ("single", "sessions", "hist"):
             cmd += ["-append", f"max_tokens={a.max_tokens} print_tokens=1"]
-        elif a.mode in ("net", "tlog"):
+        elif a.mode in ("net", "tlog", "model"):
+            dev = "e1000" if a.mode == "model" else NICS[a.nic][0]
             cmd += ["-append", f"max_tokens={a.max_tokens}",
-                    "-netdev", "user,id=n0", "-device", f"{NICS[a.nic][0]},netdev=n0"]
-    if a.mode in ("single", "sessions", "hist", "net", "tlog"):
+                    "-netdev", "user,id=n0", "-device", f"{dev},netdev=n0"]
+    if a.mode in ("single", "sessions", "hist", "net", "tlog", "model"):
         cmd += [
             "-display", "none", "-no-reboot", "-monitor", "none", "-serial", "stdio",
             "-device", "isa-debug-exit,iobase=0x501,iosize=0x02",
@@ -298,6 +302,70 @@ def run_tlog_test(cmd, timeout):
     return buf, time.time() - t0, rc
 
 
+def run_model_test(cmd, timeout):
+    """/model download over the polled e1000 stack against a local HTTP server on 10.0.2.2.
+
+    The boot model is --model (a synthetic fake .asmbin); the server offers a
+    second fake model with a different layer count, plus a text file that
+    model_check must reject with the previous model restored."""
+    import functools
+    import http.server
+    import tempfile
+    here = os.path.dirname(os.path.abspath(__file__))
+    gen = os.path.join(here, "..", "02-baremetal-os", "scripts", "gen_fake_model.py")
+    t0 = time.time()
+    with tempfile.TemporaryDirectory() as root:
+        alt_path = os.path.join(root, "alt.asmbin")
+        subprocess.run([sys.executable, gen, alt_path, "151669", "1"],
+                       check=True, stdout=subprocess.DEVNULL)
+        alt_size = os.path.getsize(alt_path)
+        with open(os.path.join(root, "bad.txt"), "wb") as f:
+            f.write(b"not an asmbin\n")
+
+        class Quiet(http.server.SimpleHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+        server = http.server.ThreadingHTTPServer(
+            ("127.0.0.1", 0), functools.partial(Quiet, directory=root))
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            url = f"http://10.0.2.2:{port}"
+            lines = [
+                "/model",
+                f"/model {url}/alt.asmbin",
+                "/model",
+                f"/model {url}/bad.txt",
+                "/model",
+                "/model boot",
+                "/model",
+            ]
+            buf, outs, rc = run_repl(cmd, timeout, lines)
+            checks = [
+                (0, b"[model] boot model, ", "bare /model reports the boot model"),
+                (1, b"[model] loaded; chat reset", "/model <url> downloads and binds a model"),
+                (2, f"[model] downloaded model, {alt_size} bytes, ctx ".encode(),
+                 "/model reports the downloaded model and its size"),
+                (3, b"[model] load failed; previous model restored",
+                 "a non-model download is rejected and the previous model restored"),
+                (4, b"[model] downloaded model, ", "the restored model is the downloaded one"),
+                (5, b"[model] loaded; chat reset", "/model boot returns to the boot model"),
+                (6, b"[model] boot model, ", "bare /model reports the boot model again"),
+            ]
+            for idx, want, label in checks:
+                if want not in outs[idx]:
+                    raise AssertionError(
+                        f"{label}: {want!r} not in the reply to {lines[idx]!r}: {outs[idx]!r}")
+                print(f"[test] PASS: {label}")
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=5)
+    return buf, time.time() - t0, rc
+
+
 def gen_tokens(output, label):
     m = GEN_TOKENS_RE.search(output)
     if m is None:
@@ -478,7 +546,7 @@ def run_samp_test(cmd, timeout):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("mode", choices=["banner", "gen", "single", "sessions", "samp", "hist", "net", "tlog"])
+    ap.add_argument("mode", choices=["banner", "gen", "single", "sessions", "samp", "hist", "net", "tlog", "model"])
     ap.add_argument("--kernel", default="build/asm-llm-os.elf")
     ap.add_argument("--nic", choices=sorted(NICS), default="virtio", help="net / tlog modes: the PCI card QEMU provides")
     ap.add_argument("--model", default="models/qwen3-0.6b-q8_0.asmbin")
@@ -519,11 +587,12 @@ def main():
 
     cmd = build_cmd(a)
     print("CMD:", " ".join(cmd), flush=True)
-    if a.mode in ("samp", "net", "tlog"):
+    if a.mode in ("samp", "net", "tlog", "model"):
         if a.mode == "net":
             buf, elapsed, rc = run_net_test(cmd, timeout, a.nic)
         else:
-            buf, elapsed, rc = {"samp": run_samp_test, "tlog": run_tlog_test}[a.mode](cmd, timeout)
+            buf, elapsed, rc = {"samp": run_samp_test, "tlog": run_tlog_test,
+                                "model": run_model_test}[a.mode](cmd, timeout)
         if a.log:
             with open(a.log, "wb") as f:
                 f.write(buf)

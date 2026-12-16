@@ -136,6 +136,9 @@ global transformer_prefill
 global g_prefill_batch
 global kv_reserve
 global kv_trim
+%ifdef BARE_METAL
+global kv_pool_reset
+%endif
 global g_kv_pool_blocks
 global g_kv_free_blocks
 %if FAST_Q8
@@ -1791,6 +1794,16 @@ kv_trim:
     inc     qword [rel g_kv_free_blocks]
     jmp     .lp
 .done:
+    ret
+
+; void kv_pool_reset(void)
+; Forget the shared block pool. Used when a model switch (/model) changes the
+; per-block KV size, so old blocks must not be recycled for the new model.
+; The blocks stay allocated from the bump arena (sys_munmap is a no-op).
+kv_pool_reset:
+    mov     qword [rel g_kv_free_head], 0
+    mov     qword [rel g_kv_free_blocks], 0
+    mov     qword [rel g_kv_pool_blocks], 0
     ret
 %else
 ; ----------------------------------------------------------------------------

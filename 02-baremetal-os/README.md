@@ -358,6 +358,7 @@ greater than one. In single-session builds `/new` is an alias for `/clear`.
 | `/stats`, `/ctx` | Context usage, sampling settings, system prompt, and the last reply's prefill/decode speed (`/ctx`: context usage only) |
 | `/clock` | Print TSC MHz vs effective frequency from APERF/MPERF (`0` / `n/a` when APERF does not increment, e.g. QEMU TCG) |
 | `/fetch http[s]://host[:port]/path` | `GET` from the console over the polled Intel `e1000` NIC (PCI, ARP, IPv4, ICMP, DHCP, DNS, TCP, HTTP/1.0, and TLS 1.3 for `https://`). The response body is printed to VGA/COM1. HTTPS prints the leaf certificate's SHA-256 fingerprint and verifies the server `Finished`, but does **not** validate the certificate chain or signatures, so compare the fingerprint out of band before trusting a response. Requires QEMU `-nic user,model=e1000` or a real `e1000`/`e1000e` NIC; DHCP falls back to `10.0.2.15/24`, gw `10.0.2.2`, DNS `10.0.2.3`. |
+| `/model`, `/model <url>`, `/model boot` | Bare `/model` prints the active `.asmbin` (boot or downloaded), its byte size and context length. `/model <http(s)-url>` downloads a `.asmbin` into RAM over the same polled `e1000` stack as `/fetch` (same TLS caveat), checks it with `model_check`, rebinds the transformer, resets the chat and drops saved sessions. The response must carry a `Content-Length` of at most 2 GiB - 1 so the buffer can be sized up front (chunked or oversize responses fail without touching the running model). The model format must match the kernel: Qwen3 builds accept v1/v2/v4, Qwen3.5 builds accept v3 only; LFM3 v5 is not loadable. On a validation or init failure the previous model is re-bound and the chat is reset. `/model boot` switches back to the Multiboot/UEFI boot model. Model and arena memory are never freed (`sys_munmap` is a no-op on bare metal), so every switch permanently consumes RAM. Also available in TAB completion. |
 | `/turbo on`, `/turbo off` | Apply or park the performance policy (EIST/HWP or `PERF_CTL`). Turbo is on at boot. Bare `/turbo` prints the current clock. |
 | `/keymap` | Show the current local keyboard layout |
 | `/keymap fr` | Select French AZERTY |
@@ -387,7 +388,7 @@ greater than one. In single-session builds `/new` is an alias for `/clear`.
 
 The TLS client offers only `TLS_AES_128_GCM_SHA256` with an X25519 key share (no HelloRetryRequest), derives the RFC 8446 key schedule from SHA-256/HMAC/HKDF, checks the server `Finished`, and prints the SHA-256 fingerprint of the leaf certificate. It deliberately does **not** validate certificate chains or signatures: the handshake authenticates the peer only if you compare that fingerprint against a trusted value. TLS 1.2 and older, session resumption, client certificates, and post-handshake authentication are not implemented.
 
-The stack is client-only: one active TCP connection, no listening socket. The NIC is initialized lazily on the first `/fetch`.
+The stack is client-only: one active TCP connection, no listening socket. The NIC is initialized lazily on the first `/fetch`, `/apt`, or `/model` download.
 
 ### Tab completion
 

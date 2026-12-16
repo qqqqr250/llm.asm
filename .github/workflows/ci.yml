@@ -694,6 +694,15 @@ jobs:
               --model "$MODEL" --ram "$RAM" --log "build/ci-logs/net-$nic-$SIZE.log"
           done
 
+      - name: Runtime model switch test (/model download over the polled e1000 stack)
+        if: matrix.size == '0.6b' && matrix.quant == 'q8_0'
+        run: |
+          mkdir -p build/ci-logs
+          python3 02-baremetal-os/scripts/gen_fake_model.py build/fake-model-boot.asmbin 151669 2
+          python3 scripts/test_qemu_boot.py model --accel kvm \
+            --kernel build/asm-llm-os.elf --model build/fake-model-boot.asmbin \
+            --log "build/ci-logs/model-$SIZE.log"
+
       - name: Token log over the network (/tlog send and /tlog load against tools/tokhost.py)
         if: matrix.size == '0.6b' && matrix.quant == 'q8_0'
         run: |

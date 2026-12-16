@@ -105,6 +105,7 @@ extern qemu_shutdown
 extern machine_reboot
 extern check_reboot_key
 extern net_fetch
+extern net_download_alloc
 extern net_print_info
 extern crypto_selftest
 extern x25519_selftest
@@ -135,9 +136,7 @@ extern tp_run_selftest
 %endif
 extern tp_shutdown
 extern model_init
-%ifdef REPORT_MODEL_ERROR
 extern g_model_err
-%endif
 extern transformer_forward
 extern cs_note_turn
 extern cs_shift
@@ -159,6 +158,7 @@ extern cs_state_restore
 %endif
 extern kv_reserve
 extern kv_trim
+extern kv_pool_reset
 extern g_kv_pool_blocks
 extern g_kv_free_blocks
 extern tok_build_chat_prompt
@@ -439,6 +439,10 @@ kernel_main:
     call    model_init
     test    rax, rax
     js      .err_model
+    mov     rax, [rel g_mod_start]
+    mov     [rel g_cur_model_base], rax
+    mov     rax, [rel g_mod_size]
+    mov     [rel g_cur_model_size], rax
 %ifdef QWEN35
     cmp     dword [rel opt_taps], 0
     je      .no_taps
@@ -781,7 +785,7 @@ kernel_main:
     lea     rsi, [rel cmd_status]
     call    str_eq
     test    eax, eax
-    jz      .chk_fetch
+    jz      .chk_model
     mov     edi, 1
     lea     rsi, [rel msg_status]
     call    write_cstr
@@ -802,6 +806,88 @@ kernel_main:
     call    write_u64
     mov     edi, 1
     lea     rsi, [rel msg_status_end]
+    call    write_cstr
+    jmp     .repl_loop
+
+    ; /model [<http(s)-url>|boot] - download a .asmbin and rebind it, or go
+    ; back to the model the kernel booted with. The current model stays in RAM
+    ; (sys_munmap is a no-op), so /model boot always works.
+.chk_model:
+    mov     rdi, r12
+    lea     rsi, [rel cmd_model]
+    call    cmd_eq_or_args
+    test    eax, eax
+    jz      .chk_fetch
+    test    rdx, rdx
+    jz      .model_info
+    mov     rdi, rdx
+    lea     rsi, [rel cmd_boot]
+    call    str_eq
+    test    eax, eax
+    jnz     .model_boot
+    mov     dil, VGA_ATTR_CYAN
+    call    vga_set_color
+    mov     edi, 1
+    lea     rsi, [rel msg_model_dl]
+    call    write_cstr
+    ; Recover the URL argument from the untouched line buffer.
+    mov     rdi, r12
+    lea     rsi, [rel cmd_model]
+    call    cmd_eq_or_args
+    mov     rdi, rdx
+    lea     rsi, [rel g_model_len]
+    call    net_download_alloc
+    test    rax, rax
+    js      .model_dl_fail
+    mov     rdi, rax
+    mov     rsi, [rel g_model_len]
+    call    model_bind
+    jmp     .repl_loop
+.model_boot:
+    mov     rdi, [rel g_mod_start]
+    mov     rsi, [rel g_mod_size]
+    call    model_bind
+    jmp     .repl_loop
+.model_dl_fail:
+    cmp     eax, -4
+    je      .model_dl_oom
+    mov     edi, 1
+    lea     rsi, [rel msg_model_dl_fail]
+    call    write_cstr
+    jmp     .repl_loop
+.model_dl_oom:
+    mov     edi, 1
+    lea     rsi, [rel msg_model_oom]
+    call    write_cstr
+    jmp     .repl_loop
+.model_info:
+    mov     edi, 1
+    lea     rsi, [rel msg_model_cur]
+    call    write_cstr
+    mov     rax, [rel g_cur_model_base]
+    cmp     rax, [rel g_mod_start]
+    jne     .model_info_dl
+    lea     rsi, [rel msg_model_cur_boot]
+    jmp     .model_info_kind
+.model_info_dl:
+    lea     rsi, [rel msg_model_cur_dl]
+.model_info_kind:
+    mov     edi, 1
+    call    write_cstr
+    mov     edi, 1
+    mov     rsi, [rel g_cur_model_size]
+    call    write_u64
+    mov     edi, 1
+    lea     rsi, [rel msg_model_bytes]
+    call    write_cstr
+    mov     edi, 1
+    mov     rsi, [rel g_ctx + CTX_MAX_SEQ]
+    call    write_u64
+    mov     edi, 1
+    lea     rsi, [rel msg_nl]
+    call    write_cstr
+    mov     edi, 1
+    lea     rsi, [rel msg_model_usage]
     call    write_cstr
     jmp     .repl_loop
 
@@ -2125,8 +2211,8 @@ session_create:
     jmp     .find_free
 .free_found:
     call    session_save_current
-    mov     rdi, [rel g_mod_start]
-    mov     rsi, [rel g_mod_size]
+    mov     rdi, [rel g_cur_model_base]
+    mov     rsi, [rel g_cur_model_size]
     mov     rdx, [rel opt_ctx_len]
     call    model_init
     test    rax, rax
@@ -2739,6 +2825,111 @@ print_stats_cmd:
     mov     edi, 1
     lea     rsi, [rel msg_stats_tps]
     call    write_cstr
+    add     rsp, 8
+    ret
+
+; ============================================================================
+; Model rebinding (/model)
+; ============================================================================
+
+; ----------------------------------------------------------------------------
+; void model_bind(const void *base in rdi, uint64 size in rsi)
+; Rebinds the transformer to a different .asmbin that is already in RAM and
+; resets the chat. On failure the previous model is re-bound, the engine error
+; is printed, and the chat is reset. Model memory is never freed (the
+; bare-metal sys_munmap is a no-op), so the boot model stays available and
+; /model boot always works. Each bind allocates a fresh per-session arena from
+; the bump allocator; repeated switches therefore consume RAM.
+; ----------------------------------------------------------------------------
+model_bind:
+    push    rbx
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    mov     rbx, rdi                    ; new base
+    mov     r12, rsi                    ; new size
+    mov     r13, [rel g_cur_model_base] ; previous base (rollback)
+    mov     r14, [rel g_cur_model_size] ; previous size
+%if MAX_CHAT_SESSIONS > 1
+    call    session_save_current        ; rollback copy of the live context
+%endif
+    mov     rdi, rbx
+    mov     rsi, r12
+    mov     rdx, [rel opt_ctx_len]
+    call    model_init
+    test    rax, rax
+    js      .fail
+    mov     [rel g_cur_model_base], rbx
+    mov     [rel g_cur_model_size], r12
+    call    kv_pool_reset               ; KV block size may differ per model
+    call    model_reset_chat
+%if MAX_CHAT_SESSIONS > 1
+    ; Every saved session points at the old model and arena: drop them all
+    ; and keep the fresh context as session 0.
+    lea     rdi, [rel session_slots]
+    xor     eax, eax
+    mov     ecx, (MAX_CHAT_SESSIONS * SESSION_SLOT_SIZE) / 8
+    cld
+    rep stosq
+    mov     qword [rel current_session], 0
+    mov     qword [rel session_slots + SESSION_ACTIVE], 1
+    call    session_save_current
+%endif
+    mov     dil, VGA_ATTR_CYAN
+    call    vga_set_color
+    mov     edi, 1
+    lea     rsi, [rel msg_model_ok]
+    call    write_cstr
+    jmp     .out
+.fail:
+    cmp     rax, -5                     ; model_check's own message is set only here
+    jne     .fail_generic
+    mov     rsi, [rel g_model_err]
+    test    rsi, rsi
+    jz      .fail_generic
+    mov     edi, 1
+    call    write_cstr
+    jmp     .fail_restore
+.fail_generic:
+    mov     edi, 1
+    lea     rsi, [rel msg_model_init_fail]
+    call    write_cstr
+.fail_restore:
+%if MAX_CHAT_SESSIONS > 1
+    mov     rdi, [rel current_session]
+    call    session_restore
+%else
+    mov     rdi, r13
+    mov     rsi, r14
+    mov     rdx, [rel opt_ctx_len]
+    call    model_init
+%endif
+    call    model_reset_chat
+    mov     edi, 1
+    lea     rsi, [rel msg_model_fail]
+    call    write_cstr
+.out:
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbx
+    ret
+
+; ----------------------------------------------------------------------------
+; void model_reset_chat(void)
+; Forget the multi-turn positions, the KV blocks and the ctx-shift turn list.
+; The token log is intentionally kept.
+; ----------------------------------------------------------------------------
+model_reset_chat:
+    sub     rsp, 8
+    mov     qword [rel g_chat_pos], 0
+    mov     qword [rel g_trunc_pos], 0
+    xor     edi, edi
+    call    kv_trim
+    xor     edi, edi
+    call    cs_note_turn
     add     rsp, 8
     ret
 
@@ -3595,7 +3786,7 @@ msg_repl_help:  db "Chat: /new /sessions /use N /status /tokens"
 %if NET
                 db " /net"
 %endif
-                db " /more /clear /think /nothink /bench /clock /turbo /keymap /fetch URL /disks /install /apt /halt /reboot /help", 10
+                db " /more /clear /think /nothink /bench /clock /turbo /keymap /model URL /fetch URL /disks /install /apt /halt /reboot /help", 10
 %else
 msg_repl_help:  db "Interactive Bare-Metal Chat (/status, /tokens"
 %if TLOG
@@ -3604,10 +3795,11 @@ msg_repl_help:  db "Interactive Bare-Metal Chat (/status, /tokens"
 %if NET
                 db ", /net"
 %endif
-                db ", /more, /clear, /new, /think, /nothink, /bench, /clock, /turbo, /keymap, /fetch URL, /disks, /install, /apt, /halt, /reboot, /help)", 10
+                db ", /more, /clear, /new, /think, /nothink, /bench, /clock, /turbo, /keymap, /model URL, /fetch URL, /disks, /install, /apt, /halt, /reboot, /help)", 10
 %endif
                 db "/clock reports TSC vs effective MHz;  /turbo on|off enables or parks turbo/HWP", 10
                 db "/fetch http[s]://host[:port]/path downloads a page over the e1000 NIC (TLS 1.3 for https)", 10
+                db "/model <url> downloads a .asmbin over the same NIC and rebinds it; /model boot returns to the boot model", 10
                 db "/net prints NIC link speed, MAC and the current IPv4/gateway/DNS configuration", 10
                 db "/disks lists AHCI disks and partitions;  /install <disk> writes the OS (destroys the disk)", 10
                 db "/apt update|upgrade updates the installed kernel over HTTPS with SHA-256 verification", 10
@@ -3746,6 +3938,8 @@ cmd_keymap_fr:  db "/keymap fr", 0
 cmd_keymap_us:  db "/keymap us", 0
 cmd_help:       db "/help", 0
 cmd_more:       db "/more", 0
+cmd_model:      db "/model", 0
+cmd_boot:       db "boot", 0
 cmd_fetch:      db "/fetch", 0
 cmd_net:        db "/net", 0
 cmd_cryptotest: db "/cryptotest", 0
@@ -3769,6 +3963,17 @@ msg_install_fail: db "[install] FAILED, code ", 0
 msg_install_done: db "[install] complete; power off, remove the installer medium, boot the disk", 10, 0
 msg_install_tail: db " yes", 10, 0
 msg_fetch_usage: db "Usage: /fetch http[s]://host[:port]/path", 10, 0
+msg_model_usage: db "Usage: /model <http(s)://host/path.asmbin>  |  /model boot", 10, 0
+msg_model_cur:   db "[model] ", 0
+msg_model_cur_boot: db "boot model, ", 0
+msg_model_cur_dl:   db "downloaded model, ", 0
+msg_model_bytes: db " bytes, ctx ", 0
+msg_model_dl:    db "[model] downloading (needs the same e1000 NIC as /fetch)", 10, 0
+msg_model_ok:    db "[model] loaded; chat reset", 10, 0
+msg_model_fail:  db "[model] load failed; previous model restored, chat reset", 10, 0
+msg_model_dl_fail: db "[model] download failed (e1000 NIC, and a Content-Length response)", 10, 0
+msg_model_oom:   db "[model] not enough free RAM for that model", 10, 0
+msg_model_init_fail: db "[model] model_init failed (bad header/version, or arena OOM)", 10, 0
 
 ; Tab completion table: command address, byte length.
 ; A zero address terminates the table.
@@ -3788,6 +3993,7 @@ completion_commands:
     dq cmd_install, 8
     dq cmd_keymap, 7
     dq cmd_max, 4
+    dq cmd_model, 6
     dq cmd_more, 5
     dq cmd_new, 4
     dq cmd_nothink, 8
@@ -3889,6 +4095,9 @@ alignb 8
 g_mod_start:      resq 1
 g_mod_end:        resq 1
 g_mod_size:       resq 1
+g_cur_model_base: resq 1              ; /model: base of the live .asmbin
+g_cur_model_size: resq 1              ; /model: its byte length
+g_model_len:      resq 1              ; /model: downloaded length
 g_install_rest:   resq 1              ; /install args after the disk index
 g_active_cores:   resq 1
 g_chat_pos:       resq 1

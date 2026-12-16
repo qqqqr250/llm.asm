@@ -24,6 +24,7 @@ extern console_write
 extern console_write_cstr
 extern console_putc
 extern write_u64
+extern sys_mmap_anon
 
 extern tls_connect
 extern tls_write
@@ -33,6 +34,7 @@ extern tls_active
 
 global net_fetch
 global net_download
+global net_download_alloc
 global net_print_info
 global net_tcp_send_data
 global net_http_rx
@@ -205,6 +207,10 @@ http_redir_n:       resd 1
 http_capture_ptr:   resq 1
 http_capture_cap:   resq 1
 http_capture_len:   resq 1
+; Allocating download: the body buffer is sized from Content-Length on the
+; first body byte instead of coming from the caller.
+http_capture_alloc: resd 1
+http_capture_err:   resd 1
 
 net_sum:            resq 1
 
@@ -2675,6 +2681,8 @@ net_http_body:
     mov     r13, [rel http_capture_ptr]
     test    r13, r13
     jnz     .capture
+    cmp     dword [rel http_capture_alloc], 0
+    jne     .capture_alloc
     ; ---- print mode: never write more than 256 KiB ----
     mov     eax, 262144
     sub     eax, [rel http_body_len]
@@ -2688,6 +2696,38 @@ net_http_body:
     call    console_write
     add     dword [rel http_body_len], ebx
     jmp     .after
+
+.capture_alloc:
+    ; First body byte of an allocating download. Do not allocate for an error
+    ; status (its body is never used): just count it so the response completes.
+    cmp     byte [rel http_error], 0
+    je      .alloc_ok_status
+    add     dword [rel http_body_len], ebx
+    jmp     .after
+.alloc_ok_status:
+    ; The headers are parsed by now, so Content-Length gives the exact size;
+    ; without it there is no way to size the buffer and the download fails
+    ; instead of guessing.
+    mov     eax, [rel http_content_len]
+    test    eax, eax
+    jle     .alloc_nolen
+    mov     edi, eax
+    call    sys_mmap_anon
+    cmp     rax, -1
+    je      .alloc_oom
+    mov     [rel http_capture_ptr], rax
+    mov     r13, rax
+    mov     eax, [rel http_content_len]
+    mov     [rel http_capture_cap], rax
+    jmp     .capture
+.alloc_nolen:
+    mov     dword [rel http_capture_err], -2
+    add     dword [rel http_body_len], ebx
+    jmp     .done
+.alloc_oom:
+    mov     dword [rel http_capture_err], -4
+    add     dword [rel http_body_len], ebx
+    jmp     .done
 
 .capture:
     ; ---- capture mode: copy into the caller's buffer, honouring its capacity ----
@@ -2762,6 +2802,8 @@ net_http_clen:
     inc     rbx
     jmp     .skip_ws
 .digits:
+    ; Parse up to 10 digits into rax. Values above 0x7fffffff (2 GiB - 1)
+    ; are reported as absent (-1): dword callers would see them as negative.
     xor     eax, eax
     xor     ecx, ecx
 .dlp:
@@ -2769,15 +2811,21 @@ net_http_clen:
     sub     edx, '0'
     cmp     edx, 9
     ja      .ddone
-    imul    eax, eax, 10
-    add     eax, edx
+    imul    rax, rax, 10
+    add     rax, rdx
     inc     rbx
     inc     ecx
-    cmp     ecx, 9
+    cmp     ecx, 10
     jb      .dlp
+    movzx   edx, byte [rbx]         ; 11th digit: too large
+    sub     edx, '0'
+    cmp     edx, 9
+    jbe     .none
 .ddone:
     test    ecx, ecx
     jz      .none
+    cmp     rax, 0x7fffffff
+    ja      .none
     jmp     .out
 .next:
     inc     r14d
@@ -3390,6 +3438,64 @@ net_download:
     mov     eax, r14d
 .out:
     pop     r14
+    pop     r13
+    pop     r12
+    pop     rbx
+    ret
+
+; ----------------------------------------------------------------------------
+; void *net_download_alloc(rdi=url, rsi=&len) -> buffer, or negative
+; Like net_download, but sizes the buffer from the response Content-Length and
+; allocates it from the bare-metal bump arena. The returned buffer stays
+; allocated for the lifetime of the kernel (sys_munmap is a no-op).
+;   -2  no Content-Length (size unknown)
+;   -3  short or over-long body (received != Content-Length)
+;   -4  allocation failed
+;   other negatives are net_fetch transport errors.
+; On success *len is the exact body length.
+; ----------------------------------------------------------------------------
+net_download_alloc:
+    push    rbx
+    push    r12
+    push    r13
+    mov     r12, rsi
+    mov     qword [r12], 0
+    mov     dword [rel http_capture_err], 0
+    mov     dword [rel http_capture_alloc], 1
+    mov     qword [rel http_capture_ptr], 0
+    mov     qword [rel http_capture_cap], 0
+    mov     qword [rel http_capture_len], 0
+    call    net_fetch
+    mov     r13d, eax
+    mov     dword [rel http_capture_alloc], 0
+    mov     rbx, [rel http_capture_ptr]
+    mov     qword [rel http_capture_ptr], 0
+    mov     qword [rel http_capture_cap], 0
+    test    r13d, r13d
+    js      .fail_fetch
+    mov     eax, [rel http_capture_err]
+    test    eax, eax
+    jnz     .fail_err
+    test    rbx, rbx
+    jz      .fail_short
+    mov     rax, [rel http_capture_len]
+    mov     ecx, [rel http_content_len]
+    cmp     rax, rcx
+    jne     .fail_short
+    cmp     eax, [rel http_body_len]
+    jne     .fail_short
+    mov     [r12], rax
+    mov     rax, rbx
+    jmp     .out
+.fail_err:
+    movsxd  rax, eax                    ; sign-extend for the 64-bit caller
+    jmp     .out
+.fail_fetch:
+    movsxd  rax, r13d
+    jmp     .out
+.fail_short:
+    mov     rax, -3
+.out:
     pop     r13
     pop     r12
     pop     rbx
