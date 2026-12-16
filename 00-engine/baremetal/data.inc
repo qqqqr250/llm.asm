@@ -64,6 +64,17 @@ console_ready: db `COM1 RX/TX and GOP console online\r\n`,0
 xhci_ready_msg: db `USB: xHCI HID keyboard ready\r\n`,0
 ; Chat font sizes (console.inc CHAT_FONT_*): x scale, y scale, cell width, line pitch
 chat_font_tab: db 1,1,8,10, 1,2,8,18, 2,2,16,18
+k_xk_hdr:   db `USB: xHCI `,0
+k_xk_spad:  db ` spad `,0
+k_xk_ports: db ` ports `,0
+k_xk_halt:  db ` halt-timeout`,0
+k_xk_rst:   db ` reset-timeout`,0
+k_xk_cnr:   db ` not-ready`,0
+k_xk_run:   db ` run-timeout`,0
+k_xk_nokbd: db ` - no keyboard\r\n`,0
+k_xk_hub:   db `hub`,0
+k_xk_nodma: db `USB: no DMA memory for xHCI\r\n`,0
+k_xk_noctl: db `USB: no xHCI controller found\r\n`,0
 prompt: db `m0> `,0
 help_msg: db `help memmap pci acpi pat payload selftest gpu net reboot shutdown\r\n`,0
 unknown: db `Unknown command\r\n`,0
@@ -98,6 +109,11 @@ k_sec_cpu: db `SEC2_CPUCTL=`,0
 k_sec_mb0: db ` SEC2_MB0=`,0
 k_sec_hw: db ` SEC2_HWCFG=`,0
 k_prom0: db `PROM[0]=`,0
+%ifdef GPU_TARGET_AD10X
+k_erot: db `EROT_GRANT=`,0
+k_erot_granted: db ` granted, now=`,0
+k_erot_timeout: db ` not granted, now=`,0
+%endif
 k_rom_off: db ` 55AA_OFF=`,0
 k_rom_none: db ` 55AA/PCIR not found in PROM\r\n`,0
 k_fwsec_ok: db `VBIOS FWSEC PARSED OK:`,0
@@ -266,7 +282,10 @@ k_m2_got:   db ` got=`,0
 k_m2_exp:   db ` exp=`,0
 ; --- Hand-assembled NVIDIA Ampere SM86 (GA10x) SASS Smoke Kernel ---
 %include "../kernels/sm86/dense/sass_sm86.inc"
-%ifdef GPU_TARGET_AD10X
+%ifdef GPU_TARGET_POLARIS
+%include "drivers/amd_polaris10/pci_ids.inc"
+%include "drivers/amd_polaris10/polaris_data.inc"
+%elifdef GPU_TARGET_AD10X
 %include "drivers/nvidia_ad10x/pci_ids.inc"
 %else
 %include "drivers/nvidia_ga10x/pci_ids.inc"
@@ -293,11 +312,28 @@ block_io_guid: dd 0x964e5b21
     db 0x8e,0x39,0,0xa0,0xc9,0x69,0x72,0x3b
 k_q35_loading: db `Loading GGUF via UEFI BlockIO: `,0
 k_q35_mib:     db ` MiB `,0
+k_q35_menu_head: db `\r\nModels on this drive:\r\n`,0
+k_q35_menu_ask:  db `Press a number to choose. Enter or no key for 10 seconds starts 1.\r\n`,0
+k_q35_menu_go:   db `Starting `,0
 k_q35_loaded:  db `GGUF v3 loaded into RAM OK!\r\n`,0
 ; GGUF scalar sizes by type id 0..12 (u8 i8 u16 i16 u32 i32 f32 bool string array u64 i64 f64)
 q35_gguf_tsize: db 1,1,2,2,4,4,4,1,0,0,8,8,8
 k_q35_ple_load: db `Loading PLE N-gram shard via UEFI BlockIO: `,0
 k_q35_ple_ok:   db `PLE N-gram shard loaded into RAM OK!\r\n`,0
+k_q35_ple_segs: db `PLE N-gram shard: no single free block is big enough, loading it in `,0
+k_q35_pieces:   db ` pieces\r\n`,0
+k_q35_noram:    db `\r\n*** NOT ENOUGH SYSTEM RAM ***\r\n`,0
+k_q35_nr_gguf:  db `The model GGUF needs one contiguous block of `,0
+k_q35_nr_ple:   db `The PLE N-gram shard needs `,0
+k_q35_nr_ple2:  db `more, but only `,0
+k_q35_nr_ple3:  db ` is left (the model already holds `,0
+k_q35_nr_mib:   db ` MiB`,0
+k_q35_nr_close: db `)`,0
+k_q35_nr_free:  db `Free system RAM: `,0
+k_q35_nr_big:   db ` MiB, largest free block: `,0
+k_q35_nr_total: db `This image needs about `,0
+k_q35_nr_hint:  db ` MiB of free system RAM in total (model plus PLE shard).\r\n`
+                db `Stopped before the long model read. Add RAM or use a smaller model.\r\n`,0
 ; --- llm.asm TUI & nvtop GPU HUD Strings ---
 k_tui_brand:   db `llm.asm`,0
 k_tui_badge:   db `BARE-METAL OS`,0

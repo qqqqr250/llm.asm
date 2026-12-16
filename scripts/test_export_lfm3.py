@@ -390,7 +390,7 @@ def main():
                    "differs")
     clone_with_cfg(model, os.path.join(WORK, "small-vocab"), vocab_size=1000)
     expect_refusal("tokenizer ids past vocab_size are refused", os.path.join(WORK, "small-vocab"),
-                   "past vocab_size")
+                   "expected token id in")
 
     # 7. Reader refusals
     for name, blob, needle in (

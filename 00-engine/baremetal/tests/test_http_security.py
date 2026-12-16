@@ -45,7 +45,7 @@ class HttpSecurity(unittest.TestCase):
         self.assertEqual(json.loads(body), {"status": "ok"})
 
     def test_authentication(self):
-        for route in (b"GET /v1/models", b"GET /apps/demo", b"GET /preview",
+        for route in (b"GET /v1/models", b"GET /screenshot", b"GET /apps/demo", b"GET /preview",
                       b"POST /v1/chat/completions"):
             for fields in ([], [b"Authorization: Bearer short"],
                            [AUTH[:-1] + b"0"], [b"X-Authorization: Bearer " + TOKEN]):
@@ -134,6 +134,164 @@ class HttpSecurity(unittest.TestCase):
         _, reply = self.exchange(request(CHAT, HOST, AUTH, CT, field, body=MESSAGES), 200, "model")
         self.assertEqual(json.loads(reply)["model"], "bmnet-snp-mock")
 
+    def chat(self, extra, status=200, mode="words"):
+        body = b'{"messages":[{"role":"user","content":"hi"}],' + extra + b"}"
+        field = b"Content-Length: " + str(len(body)).encode()
+        return self.exchange(request(CHAT, HOST, AUTH, CT, field, body=body), status, mode)
+
+    FULL = "Hello world! STOP and more END tail"
+
+    def words(self, extra, stream=False):
+        """-> (text, finish_reason, usage or None, raw reply) from the fixed-text engine."""
+        if stream:
+            extra += b',"stream":true'
+        _, reply = self.chat(extra, 200, "words")
+        if not stream:
+            data = json.loads(reply)
+            choice = data["choices"][0]
+            return choice["message"]["content"], choice["finish_reason"], data["usage"], reply
+        self.assertTrue(reply.endswith(b"data: [DONE]\n\n"))
+        text, finish, usage = "", None, None
+        for line in reply.decode().split("\n\n"):
+            if not line.startswith("data: {"):
+                continue
+            chunk = json.loads(line[6:])
+            usage = chunk.get("usage", usage)
+            for choice in chunk["choices"]:
+                text += choice["delta"].get("content", "")
+                finish = choice["finish_reason"] or finish
+        return text, finish, usage, reply
+
+    def test_stop_sequences(self):
+        cases = (
+            (b'"stop":"STOP"', "Hello world! "),               # split across two pieces
+            (b'"stop":["zzz","more"]', "Hello world! STOP and "),
+            (b'"stop":"H"', ""),                               # first byte
+            (b'"stop":" tail"', "Hello world! STOP and more END"),
+            (b'"stop":["world! STOPPED","ld"]', "Hello wor"),  # complete beats a longer partial
+            (b'"stop":["o w","o"]', "Hell"),
+        )
+        for stream in (False, True):
+            for extra, want in cases:
+                text, finish, _, _ = self.words(extra, stream)
+                self.assertEqual((text, finish), (want, "stop"), (extra, stream))
+            # nothing matches: all of the text, including a held-back near miss at the end
+            for extra in (b'"stop":"xyz"', b'"stop":" tailX"', b'"stop":null', b'"stop":[]',
+                          b'"stop":""', b'"stop":["","END tail!"]'):
+                text, finish, _, _ = self.words(extra, stream)
+                self.assertEqual((text, finish), (self.FULL, "stop"), (extra, stream))
+        text, _, usage, _ = self.words(b'"stop":"STOP"')
+        self.assertEqual(usage["completion_tokens"], 4)        # ended at the piece that completed it
+        for bad in (b'"stop":["a","b","c","d","e"]', b'"stop":"' + b"x" * 64 + b'"',
+                    b'"stop":[1]', b'"stop":["ok",null]', b'"stop":123', b'"stop":true'):
+            _, reply = self.chat(bad, 400, "words")
+            self.assertIn("parameter", json.loads(reply)["error"]["message"], bad)
+        text, _, _, _ = self.words(b'"stop":"' + b"x" * 63 + b'"')
+        self.assertEqual(text, self.FULL)
+        # Escaped supplementary Unicode surrogate pair matches literal UTF-8 stop output
+        for stop_expr in (b'"stop":"\\ud83d\\ude00"', b'"stop":"\xf0\x9f\x98\x80"'):
+            _, reply = self.chat(stop_expr, 200, "uni")
+            data = json.loads(reply)
+            self.assertEqual(data["choices"][0]["message"]["content"], "Hi ", stop_expr)
+            self.assertEqual(data["choices"][0]["finish_reason"], "stop", stop_expr)
+            self.assertEqual(data["usage"]["completion_tokens"], 1, stop_expr)
+        # Rejected output batch must discard held stop suffix and stay finish_reason=length
+        _, reply = self.chat(b'"stop":"ABC"', 200, "ovstop")
+        data = json.loads(reply)
+        self.assertEqual(data["choices"][0]["finish_reason"], "length")
+        self.assertEqual(len(data["choices"][0]["message"]["content"]), 32767)
+        self.assertFalse(data["choices"][0]["message"]["content"].endswith("A"))
+        self.assertEqual(data["usage"]["completion_tokens"], 8192)
+
+    def test_stream_usage(self):
+        _, _, usage, reply = self.words(b'"stream_options":{"include_usage":true}', stream=True)
+        self.assertEqual(usage, {"prompt_tokens": 3, "completion_tokens": 6, "total_tokens": 9})
+        self.assertLess(reply.index(b'"finish_reason":"stop"'), reply.index(b'"usage"'))
+        for extra in (b'"user":"x"', b'"stream_options":{"include_usage":false}',
+                      b'"stream_options":null', b'"stream_options":{}'):
+            _, _, usage, reply = self.words(extra, stream=True)
+            self.assertIsNone(usage, extra)
+            self.assertNotIn(b"usage", reply)
+        _, reply = self.chat(b'"stream_options":123', 400, "words")
+        self.assertIn("parameter", json.loads(reply)["error"]["message"])
+
+    def test_n_and_developer_role(self):
+        for ok in (b'"n":1', b'"n":null', b'"n":1.0', b'"n":1.00'):
+            self.assertEqual(self.words(ok)[0], self.FULL)
+        for bad in (b'"n":2', b'"n":0', b'"n":16', b'"n":-1', b'"n":1.5', b'"n":"1"', b'"n":false'):
+            _, reply = self.chat(bad, 400, "words")
+            self.assertIn("parameter", json.loads(reply)["error"]["message"], bad)
+        for role, code in ((b"system", 0), (b"developer", 0), (b"user", 1), (b"assistant", 2),
+                           (b"developers", 1), (b"sys", 1)):
+            body = b'{"messages":[{"role":"' + role + b'","content":"x"},{"role":"user","content":"hi"}]}'
+            field = b"Content-Length: " + str(len(body)).encode()
+            _, reply = self.exchange(request(CHAT, HOST, AUTH, CT, field, body=body), 200, "role")
+            self.assertEqual(json.loads(reply)["choices"][0]["message"]["content"], f"r={code}", role)
+
+    def echoed(self, extra):
+        _, reply = self.chat(extra, 200, "q-echo")
+        return json.loads(reply)["choices"][0]["message"]["content"]
+
+    def test_sampling_policy(self):
+        subprocess.run([BIN, "sampling"], check=True, timeout=2)
+
+    def test_sampling_fields(self):
+        unset = "t=4294967295 p=4294967295 k=0 s=0 seed="
+        self.assertTrue(self.echoed(b'"user":"x"').startswith(unset))
+        self.assertEqual(self.echoed(b'"temperature":0.7,"top_p":0.95,"top_k":40,"seed":42'),
+                         "t=700 p=950 k=40 s=1 seed=42")
+        self.assertEqual(self.echoed(b'"temperature": 2 , "top_p":1.0,"top_k":1,"seed":0'),
+                         "t=2000 p=1000 k=1 s=1 seed=0")
+        self.assertEqual(self.echoed(b'"temperature":0,"top_p":0,"top_k":1000'),
+                         "t=0 p=0 k=1000 s=0 seed=0")
+        self.assertTrue(self.echoed(b'"temperature":0.12345,"seed":null').startswith("t=123 p=4294967295 k=0 s=0"))
+        # OpenAI clients may send null for temperature/top_p/top_k or top_k: 0 (all keep defaults)
+        self.assertTrue(self.echoed(b'"temperature":null,"top_p":null,"top_k":null,"seed":null').startswith(unset))
+        self.assertTrue(self.echoed(b'"temperature":0.7,"temperature":null,"top_k":0').startswith(unset))
+        self.assertEqual(self.echoed(b'"seed":-42'),
+                         f"t=4294967295 p=4294967295 k=0 s=1 seed={2**64 - 42}")
+        for bad in (b'"temperature":2.001', b'"temperature":2.0001', b'"temperature":-0.5',
+                    b'"temperature":4294967.296', b'"temperature":"hot"', b'"temperature":1e-1',
+                    b'"temperature":nullx', b'"top_p":1.5', b'"top_p":1.0001',
+                    b'"top_p":4294967.296', b'"top_p":-1', b'"top_p":null1',
+                    b'"top_k":1001', b'"top_k":4294968.296', b'"top_k":2.5',
+                    b'"top_k":5.0001', b'"top_k":0.5', b'"top_k":-3', b'"top_k":nullx',
+                    b'"seed":"abc"', b'"seed":true', b'"seed":1.5', b'"seed":-'):
+            _, reply = self.chat(bad, 400, "q-echo")
+            self.assertIn("parameter", json.loads(reply)["error"]["message"], bad)
+        # a body without messages is still reported as before
+        body = b'{"temperature":0.5}'
+        field = b"Content-Length: " + str(len(body)).encode()
+        _, reply = self.exchange(request(CHAT, HOST, AUTH, CT, field, body=body), 400, "q-echo")
+        self.assertIn("JSON", json.loads(reply)["error"]["message"])
+
+    def test_response_format(self):
+        user = {"role": "user", "content": "Reply in JSON."}
+        for fmt, flag in (({"type": "json_object"}, 1), ({"type": "text"}, 0), (None, 0), ({}, 0)):
+            body = json.dumps({"messages": [user], "response_format": fmt}).encode()
+            field = b"Content-Length: " + str(len(body)).encode()
+            _, reply = self.exchange(request(CHAT, HOST, AUTH, CT, field, body=body), 200, "j-flag")
+            self.assertEqual(json.loads(reply)["choices"][0]["message"]["content"], f"json={flag}", fmt)
+        body = json.dumps({"messages": [user]}).encode()
+        field = b"Content-Length: " + str(len(body)).encode()
+        _, reply = self.exchange(request(CHAT, HOST, AUTH, CT, field, body=body), 200, "j-flag")
+        self.assertEqual(json.loads(reply)["choices"][0]["message"]["content"], "json=0")
+        for bad in ({"response_format": {"type": "json_schema", "json_schema": {"name": "x", "schema": {}}}},
+                    {"response_format": {"type": "xml"}},
+                    {"response_format": {"type": 1}},
+                    {"response_format": "json_object"},
+                    {"response_format": 123},
+                    {"response_format": []}):
+            body = json.dumps({"messages": [user], **bad}).encode()
+            field = b"Content-Length: " + str(len(body)).encode()
+            _, reply = self.exchange(request(CHAT, HOST, AUTH, CT, field, body=body), 400, "j-flag")
+            self.assertIn("parameter", json.loads(reply)["error"]["message"], bad)
+        # Backend without LLM_OPS_SET_JSON must reject json_object with 400
+        body = json.dumps({"messages": [user], "response_format": {"type": "json_object"}}).encode()
+        field = b"Content-Length: " + str(len(body)).encode()
+        _, reply = self.exchange(request(CHAT, HOST, AUTH, CT, field, body=body), 400, "q-echo")
+        self.assertIn("parameter", json.loads(reply)["error"]["message"])
+
     def test_nonstream_buffer_exhaustion_sets_length_and_stops(self):
         field = b"Content-Length: " + str(len(MESSAGES)).encode()
         _, reply = self.exchange(request(CHAT, HOST, AUTH, CT, field, body=MESSAGES), 200, "buf")
@@ -144,6 +302,55 @@ class HttpSecurity(unittest.TestCase):
         self.assertEqual(len(content.encode("utf-8")), 32766)
         self.assertTrue(content.endswith("abcdab"))
         self.assertEqual(data["usage"]["completion_tokens"], 8192)
+
+
+    def test_screenshot_bmp_formats(self):
+        # 2x2 padded (stride=3) framebuffer across all 3 UEFI GOP pixel formats:
+        #   s1: BGRX direct copy; s0: RGBX -> BGRX; s2: RGB565 bitmasks -> BGRX.
+        expected = {
+            "s1": (0x00112233, 0x00445566, 0x00778899, 0x00aabbcc),
+            "s0": (0x00112233, 0x00445566, 0x00778899, 0x00aabbcc),
+            "s2": (0x00ff0000, 0x0000ff00, 0x000000ff, 0x00ffffff),
+        }
+        for mode, pixels in expected.items():
+            headers, body = self.exchange(
+                request(b"GET /screenshot HTTP/1.1", HOST, AUTH), 200, mode
+            )
+            self.assertIn(b"Content-Type: image/bmp", headers)
+            self.assertEqual(len(body), 54 + 16)
+            self.assertEqual(body[:2], b"BM")
+            self.assertEqual(int.from_bytes(body[18:22], "little"), 2)
+            self.assertEqual(int.from_bytes(body[22:26], "little", signed=True), -2)
+            self.assertEqual(int.from_bytes(body[30:34], "little"), 0)  # BI_RGB
+            got = tuple(
+                int.from_bytes(body[54 + i * 4 : 58 + i * 4], "little")
+                for i in range(4)
+            )
+            self.assertEqual(got, pixels, f"mode {mode}")
+
+    def test_malformed_json_skip_returns_400(self):
+        # Malformed bodies where json_skip_value meets a delimiter or EOF must
+        # fail fast with HTTP 400 rather than looping forever in .cpart_skip.
+        cases = (
+            b'{"messages":[{"content":[}',
+            b'{"messages":[{"content":[   }',
+            b'{"messages":[{"content":[}]}}',
+            b'{"messages":[{"content":[1,}]}}',
+            b'{"messages":[{"content":[{"type":}]}]}',
+            b'{"messages":[{"role":"user","content":}]}',
+            b'{"messages":[{"role":"user","content":"hi"}],"extra":}',
+            b'{"messages":[{"role":"user","content":"hi"}],"stream":}',
+            b'{"messages":[{"role":"user","content":"hi"}],"stream_options":{"x":}}',
+            b'{"messages":[{"role":"user","content":"hi"}],"extra":"unterminated',
+            b'{"messages":[{"role":"user","content":"hi"}],"extra":[1,2',
+        )
+        for body in cases:
+            field = b"Content-Length: " + str(len(body)).encode()
+            self.exchange(request(CHAT, HOST, AUTH, CT, field, body=body), 400)
+        # Valid non-object items in a multi-part content array still skip cleanly.
+        ok_body = b'{"messages":[{"role":"user","content":[{"type":"text","text":"hi"},123,null,"x"]}]}'
+        field = b"Content-Length: " + str(len(ok_body)).encode()
+        self.exchange(request(CHAT, HOST, AUTH, CT, field, body=ok_body), 200)
 
 
 if __name__ == "__main__":

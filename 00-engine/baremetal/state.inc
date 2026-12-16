@@ -288,6 +288,18 @@ q35_model_name: resb Q35_MODEL_NAME_MAX+1   ; general.name of the loaded GGUF, f
 q35_ple_pa:     resq 1
 q35_ple_size:   resq 1
 q35_ple_off:    resq 1
+q35_ple_va:     resq 1                  ; address the engine reads the PLE table at
+q35_ple_tmp:    resq 1
+q35_ple_rsv_pa: resq 1
+q35_ple_nseg:   resq 1                  ; pieces (low dword); 0 = one contiguous block at q35_ple_pa
+Q35_PLE_MAX_SEGS equ 512
+q35_ple_segs:   resq 2*Q35_PLE_MAX_SEGS ; pieces: {2 MiB-aligned PA, bytes}
+q35_mm_len:     resq 1                  ; memory-map snapshot for the out-of-RAM report
+q35_mm_key:     resq 1
+q35_mm_dsize:   resq 1
+q35_mm_dver:    resq 1
+Q35_MM_BUF_SIZE equ 65536
+q35_mm_buf:     resb Q35_MM_BUF_SIZE
 q35_cur_lba:    resq 1
 q35_done_mb:    resq 1
 q35_chunk_act:  resq 1
@@ -319,6 +331,7 @@ hud_tps_hist:   resb 32
 hud_str_buf:    resb 32
 reserve_align 64
 q35_hud_metrics: resb 128
+q35_menu_key:   resq 1
 reserve_align 4096
 q35_sb_buf:     resb 4096
 %include "net/net_state.inc"
@@ -340,7 +353,7 @@ resb 7
 %ifdef QWEN35_ENGINE
 ; --- Self-Evolving Bare-Metal OS V1 State (HAL + Theme + WM + AppFS + Agent + TinyC) ---
 reserve_align 64
-llm_ops_table:      resq 8
+llm_ops_table:      resq 11               ; LLM_OPS_TABLE_SIZE / 8 (hal/llm_ops.inc)
 llm_info_cur:       resb 128
 os_theme:           resb 96
 wm_last_tick_ms:    resq 1
@@ -362,11 +375,14 @@ ag_tc_found:        resb 1
 ag_one_ch:          resb 1
 agent_effort:       resb 1
 ag_in_think:        resb 1
+ag_stop_req:        resb 1                ; Esc pressed during generation
 ag_coding_shown:    resb 1
 ag_step_http:       resb 1
 agent_http_tools:   resb 1
+agent_http_sampled: resb 1                ; this API request changed the sampler; restore after
 wm_str_buf:         resb 128
 agent_fam_ptr:      resq 1
+agent_temp_milli:   resd 1                ; sampling temperature x1000 (/temp)
 ag_out_cb:          resq 1
 ag_out_ctx:         resq 1
 ag_tc_open_ptr:     resq 1
@@ -404,7 +420,13 @@ app_tmp_meta:       resb 64
 reserve_align 64
 %include "os/tiny_c_state.inc"
 reserve_align 4096
-chat_log_buf:       resb 16384 * 2
+chat_log_buf:       resb (1<<20) * 2      ; CHAT_LOG_CAP entries (os/wm_split.inc)
+chat_view_off:      resd 1                ; scrollback: 0 = live, nonzero = scrolled
+chat_sb_line:       resd 1                ; scratch for wm_chat_render_view / replay
+chat_sb_col:        resd 1
+chat_sb_saved:      resd 1                ; scratch: anchor captured flag
+chat_log_seq:       resq 1                ; monotonic count of chars pushed to chat_log_buf
+chat_view_anchor:   resq 1                ; seq of first char on top visible scrolled line
 reserve_align 4096
 web_ui_ram_buf:     resb 65536
 reserve_align 4096

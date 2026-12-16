@@ -101,6 +101,7 @@ import argparse
 from contextlib import closing
 import glob
 import json
+import math
 import os
 import struct
 import sys
@@ -273,17 +274,22 @@ class Checkpoint:
         path, dtype, shape, start, end = self._get(name)
         if dtype not in ("BF16", "F32", "F16"):
             raise ExportError(f"Unsupported dtype {dtype} for tensor {name}")
+        if not shape or not 0 <= r0 <= r1 <= shape[0]:
+            raise ExportError(f"tensor {name}: invalid row range [{r0}, {r1}) for shape {shape}")
         esize = 4 if dtype == "F32" else 2
-        row = int(np.prod(shape[1:], dtype=np.int64)) if len(shape) > 1 else 1
+        row = math.prod(shape[1:])
         if (end - start) != row * shape[0] * esize:
             raise ExportError(f"tensor {name}: data size does not match shape {shape} {dtype}")
         f = self._file(path)
         f.seek(start + r0 * row * esize)
         raw = f.read((r1 - r0) * row * esize)
+        if len(raw) != (r1 - r0) * row * esize:
+            raise ExportError(f"tensor {name}: short read from {path} for rows [{r0}, {r1})")
         out_shape = (r1 - r0,) + tuple(shape[1:])
         if dtype == "BF16":
             u16 = np.frombuffer(raw, dtype=np.uint16)
-            f32 = (u16.astype(np.uint32) << 16).view(np.float32)
+            # Widen and shift in one ufunc pass, without a second full uint32 array.
+            f32 = np.left_shift(u16, 16, dtype=np.uint32).view(np.float32)
             return f32.reshape(out_shape)
         elif dtype == "F32":
             return np.frombuffer(raw, dtype=np.float32).reshape(out_shape).copy()
@@ -461,19 +467,26 @@ def build_tokenizer_blob(tok_json_path: str, vocab_size: int, tok_cfg_path: str 
     b2u = bytes_to_unicode()
     u2b = {v: k for k, v in b2u.items()}
 
+    def checked_id(tid, source):
+        if type(tid) is not int or not 0 <= tid < vocab_size:
+            raise ExportError(f"{source}: expected token id in [0, {vocab_size}), got {tid!r}")
+        return tid
+
     tok_raw = [b""] * vocab_size
     for piece, tid in vocab.items():
-        if tid < vocab_size:
-            tok_raw[tid] = bytes(u2b[ch] for ch in piece)
+        tok_raw[checked_id(tid, "vocab")] = bytes(u2b[ch] for ch in piece)
     for at in added_tokens:
-        tid = at["id"]
-        if tid < vocab_size:
-            tok_raw[tid] = at["content"].encode("utf-8")
-    if tok_cfg_path and os.path.exists(tok_cfg_path):  # extra specials only in tokenizer_config.json (never overrides)
+        tok_raw[checked_id(at["id"], "added_tokens")] = at["content"].encode("utf-8")
+    if tok_cfg_path and os.path.exists(tok_cfg_path):  # extra specials never override existing pieces
         with open(tok_cfg_path, "r", encoding="utf-8") as f:
             for k, v in json.load(f).get("added_tokens_decoder", {}).items():
-                if int(k) < vocab_size and not tok_raw[int(k)]:
-                    tok_raw[int(k)] = v["content"].encode("utf-8")
+                try:
+                    tid = int(k)
+                except ValueError as exc:
+                    raise ExportError(f"added_tokens_decoder: invalid token id {k!r}") from exc
+                checked_id(tid, "added_tokens_decoder")
+                if not tok_raw[tid]:
+                    tok_raw[tid] = v["content"].encode("utf-8")
 
     return pack_tokenizer_blob(vocab, merges, tok_raw)
 

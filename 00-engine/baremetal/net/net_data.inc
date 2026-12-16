@@ -60,6 +60,7 @@ k_p_root:        db `/`,0
 k_p_index:       db `/index.html`,0
 k_p_health:      db `/health`,0
 k_p_models:      db `/v1/models`,0
+k_p_shot:        db `/screenshot`,0
 k_p_chat:        db `/v1/chat/completions`,0
 k_p_apps_pre:    db `/apps/`,0
 
@@ -68,11 +69,26 @@ k_jk_stream:     db `stream`,0
 k_jk_max_tokens: db `max_tokens`,0
 k_jk_max_comp:   db `max_completion_tokens`,0
 k_jk_messages:   db `messages`,0
+k_jk_stop:       db `stop`,0
+k_jk_n:          db `n`,0
+k_jk_stream_opts: db `stream_options`,0
+k_jk_incl_usage: db `include_usage`,0
+k_jk_temperature: db `temperature`,0
+k_jk_top_p:      db `top_p`,0
+k_jk_top_k:      db `top_k`,0
+k_jk_seed:       db `seed`,0
+k_jk_resp_format: db `response_format`,0
+k_jk_type:       db `type`,0
+k_jv_text:       db `text`,0
+k_jv_json_object: db `json_object`,0
+align 4
+k_net_f1000:     dd 1000.0
 k_jk_role:       db `role`,0
 k_jk_content:    db `content`,0
 k_jk_text:       db `text`,0
 k_jr_system:     db `system`,0
 k_jr_assistant:  db `assistant`,0
+k_jr_developer:  db `developer`,0
 
 ; HTTP headers & status lines
 k_http_100:      db `HTTP/1.1 100 Continue\r\n\r\n`
@@ -86,6 +102,7 @@ k_http_415:      db `HTTP/1.1 415 Unsupported Media Type\r\n`,0
 k_http_503:      db `HTTP/1.1 503 Service Unavailable\r\n`,0
 k_http_ct_hdr:   db `Content-Type: `,0
 k_ct_json:       db `application/json`,0
+k_ct_bmp:        db `image/bmp`,0
 k_ct_sandbox:    db `text/html; charset=utf-8\r\nContent-Security-Policy: sandbox; default-src 'none'; style-src 'unsafe-inline'; form-action 'none'; base-uri 'none'; frame-ancestors 'none'`,0
 k_ct_html:       db `text/html; charset=utf-8`,0
 k_http_crlf:     db `\r\n`,0
@@ -121,6 +138,8 @@ k_err_badreq:    db `{"error":{"message":"Bad HTTP request","type":"invalid_requ
 K_ERR_BADREQ_LEN equ ($ - k_err_badreq)
 k_err_badjson:   db `{"error":{"message":"Invalid JSON or empty messages array","type":"invalid_request_error"}}`
 K_ERR_BADJSON_LEN equ ($ - k_err_badjson)
+k_err_param:     db `{"error":{"message":"Unsupported or out-of-range parameter value","type":"invalid_request_error"}}`
+K_ERR_PARAM_LEN  equ ($ - k_err_param)
 k_err_notfound:  db `{"error":{"message":"Not found","type":"not_found"}}`
 K_ERR_NOTFOUND_LEN equ ($ - k_err_notfound)
 k_err_large:     db `{"error":{"message":"Request exceeds 24 KiB receive buffer","type":"invalid_request_error"}}`
@@ -141,8 +160,11 @@ k_sse_pre_b:     db `","choices":[{"index":0,"delta":{"content":"`,0
 k_sse_post:      db `"},"finish_reason":null}]}\n\n`,0
 
 k_sse_done_a:    db `data: {"id":"chatcmpl-asm","object":"chat.completion.chunk","model":"`,0
-k_sse_done_stop_b: db `","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n`,0
-k_sse_done_len_b:  db `","choices":[{"index":0,"delta":{},"finish_reason":"length"}]}\n\ndata: [DONE]\n\n`,0
+k_sse_done_stop_b: db `","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}\n\n`,0
+k_sse_done_len_b:  db `","choices":[{"index":0,"delta":{},"finish_reason":"length"}]}\n\n`,0
+k_sse_usage_b:     db `","choices":[],"usage":{"prompt_tokens":`,0
+k_sse_usage_end:   db `}}\n\n`,0
+k_sse_done_tail:   db `data: [DONE]\n\n`,0
 
 ; Non-streaming OpenAI chat.completion JSON fragments
 k_cmpl_0a:       db `{"id":"chatcmpl-asm","object":"chat.completion","created":1735689600,"model":"`,0

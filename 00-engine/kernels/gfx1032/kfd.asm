@@ -2,7 +2,7 @@
 ; kfd.asm - Linux-static AMD GPU driver layer over raw amdkfd ioctls
 ;           Zero libc, zero libhsakmt, zero ROCr: x86-64 NASM + syscalls only.
 ;
-; Brings up one AQL compute queue on an RDNA2 GPU (RX 6600 / gfx1032 verified):
+; Brings up one AQL compute queue on a single RDNA GPU:
 ;   /dev/kfd + /dev/dri/renderD<n> -> ACQUIRE_VM -> shared CPU/GPU VA window
 ;   -> GTT/VRAM BOs mapped at identical CPU and GPU addresses
 ;   -> CREATE_QUEUE(COMPUTE_AQL) with ring, rptr/wptr page, EOP and CWSR area
@@ -15,7 +15,7 @@
 ;                edx = grid_x, ecx = workgroup_x, r8d = dynamic LDS bytes)
 ;   kfd_wait(rdi = timeout ms)                   -> rax = 0 | -1 on timeout
 ;   kfd_puts(rdi = cstr), kfd_putu(rdi), kfd_puthex(rdi)   -> stdout
-;   kfd_eputs(rdi = cstr), kfd_eputu(rdi)                  -> stderr
+;   kfd_eputs(rdi = cstr), kfd_eputu(rdi), kfd_eputhex(rdi) -> stderr
 ; ============================================================================
 
 bits 64
@@ -35,6 +35,10 @@ global kfd_puts
 global kfd_putu
 global kfd_eputs
 global kfd_eputu
+%ifdef QWEN4
+global kfd_eputhex
+global kfd_csig, kfd_enqueue_barrier
+%endif
 global kfd_puthex
 global kfd_now_ns
 
@@ -54,6 +58,10 @@ key_simd_cu:    db "simd_per_cu", 0
 key_memsize:    db "size_in_bytes", 0
 
 section .bss
+%ifdef QWEN4
+alignb 8
+kfd_csig:   resq 1                  ; completion signal for KQ_CSIG dispatches
+%endif
 alignb 64
 g_kfd:          resb KFD_STATE_SIZE
 alignb 64
@@ -207,6 +215,32 @@ prop_get:
     mov     rax, -1
     ret
 
+%ifdef GFX1201
+; KFD ignores HIP_VISIBLE_DEVICES. Parse --gpu and the test index strictly
+; so a typo or overflow cannot silently select GPU 0.
+; kfd_parse_gpu(rdi = decimal string) -> eax = index, CF set on error
+global kfd_parse_gpu
+kfd_parse_gpu:
+    xor     eax, eax
+.digit:
+    movzx   ecx, byte [rdi]
+    sub     ecx, '0'
+    cmp     ecx, 9
+    ja      .bad
+    imul    eax, eax, 10
+    add     eax, ecx
+    cmp     eax, 64                 ; kfd_init scans at most 64 nodes
+    jae     .bad
+    inc     rdi
+    cmp     byte [rdi], 0
+    jne     .digit
+    clc
+    ret
+.bad:
+    stc
+    ret
+%endif
+
 ; ------------------------------------------------------------------ init ---
 ; kfd_init(edi = gpu index) -> rax = 0 | -step
 kfd_init:
@@ -274,12 +308,13 @@ kfd_init:
     xor     edx, edx
     div     rcx
     mov     [g_kfd + KFD_CU_NUM], eax
-    ; Accept RDNA2 (gfx1030..gfx1036, 100300..100399) and, when built with
-    ; -DGFX1100, RDNA3 (gfx1100, 110000..110099). Callers upload encodings
-    ; with RSRC1_GFX10 (RDNA2) or RSRC1_GFX11 (RDNA3) descriptors respectively.
+    ; Select only the ISA for which the embedded kernels were assembled.
     mov     r13d, 3
     mov     eax, [g_kfd + KFD_GFXV]
-%ifdef GFX1100
+%ifdef GFX1201
+    cmp     eax, 120001             ; gfx1201 (Radeon AI PRO R9700)
+    jne     .fail
+%elifdef GFX1100
     ; RDNA3: check 110000..110099
     sub     eax, 110000
     cmp     eax, 100
@@ -348,6 +383,11 @@ kfd_init:
     syscall
     test    rax, rax
     js      .fail_errno
+%ifdef GFX1201
+    call    gfx1201_sync_vm
+    test    rax, rax
+    js      .fail_errno
+%endif
     mov     eax, [g_kfd + KFD_DRM_FD]
 
     ; 4. ACQUIRE_VM: bind the render node's GPUVM to this KFD process
@@ -579,6 +619,10 @@ kfd_init:
     pop     rbx
     ret
 
+%ifdef GFX1201
+%include "vm_sync.inc"
+%endif
+
 ; ----------------------------------------------------------------- alloc ---
 ; kfd_alloc(rdi = bytes, esi = KA_* flags) -> rax = VA | -errno
 kfd_alloc:
@@ -779,6 +823,12 @@ kfd_enqueue:
     mov     [rax + 40], rsi                 ; kernarg_address
     mov     qword [rax + 48], 0
     xor     ecx, ecx
+%ifdef QWEN4
+    test    r9d, KQ_CSIG
+    jz      .nocsig
+    mov     rcx, [kfd_csig]
+.nocsig:
+%endif
     test    r9d, KQ_SIGNAL
     jz      .nosig
     mov     rcx, [g_kfd + KFD_SIGNAL]
@@ -790,12 +840,66 @@ kfd_enqueue:
     jz      .hdr
     mov     ecx, AQL_DISPATCH_HDR | (1 << 16)
 .hdr:
+%ifdef QWEN4
+    test    r9d, KQ_NOBAR
+    jz      .bar
+    and     ecx, ~AQL_BARRIER               ; may start before the previous packet ends
+.bar:
+%endif
     sfence
     mov     [rax], ecx                      ; publish header + setup(dims = 1) in one store
     inc     r10
     mov     [g_kfd + KFD_WPTR], r10
     xor     eax, eax
     ret
+
+%ifdef QWEN4
+; kfd_enqueue_barrier(rdi = signal VA): BARRIER_AND packet; the CP holds the
+; queue until the signal's value is 0 (the host sets it), then continues with
+; system-scope acquire. Same ring handling as kfd_enqueue.
+kfd_enqueue_barrier:
+    mov     r10, [g_kfd + KFD_WPTR]
+    mov     r11, [g_kfd + KFD_PTRS]
+.space:
+    mov     rax, r10
+    sub     rax, [r11 + AQLQ_RPTR]
+    cmp     rax, (KFD_RING_BYTES / AQL_PKT_SIZE) - 1
+    jb      .room
+    push    rdi
+    call    kfd_submit
+    mov     edi, 2000
+    call    kfd_wait_rptr
+    pop     rdi
+    test    rax, rax
+    js      .full
+    mov     r10, [g_kfd + KFD_WPTR]
+    mov     r11, [g_kfd + KFD_PTRS]
+    jmp     .space
+.full:
+    mov     rax, -11
+    ret
+.room:
+    mov     rax, r10
+    and     eax, (KFD_RING_BYTES / AQL_PKT_SIZE) - 1
+    shl     eax, 6
+    add     rax, [g_kfd + KFD_RING]
+    mov     dword [rax + 4], 0
+    mov     [rax + 8], rdi                  ; dep_signal[0]
+    xor     ecx, ecx
+    mov     [rax + 16], rcx
+    mov     [rax + 24], rcx
+    mov     [rax + 32], rcx
+    mov     [rax + 40], rcx
+    mov     [rax + 48], rcx
+    mov     [rax + 56], rcx                 ; no completion signal
+    mov     ecx, AQL_TYPE_BARRIER_AND | AQL_BARRIER | AQL_ACQ_SYSTEM | AQL_REL_SYSTEM
+    sfence
+    mov     [rax], ecx
+    inc     r10
+    mov     [g_kfd + KFD_WPTR], r10
+    xor     eax, eax
+    ret
+%endif
 
 ; kfd_avail_vram() -> rax = VRAM bytes KFD will still let this process
 ; allocate (AVAILABLE_MEMORY), or negative errno
@@ -907,11 +1011,28 @@ now_ns:
 ; kfd_puts/kfd_putu write to stdout (probe programs); kfd_eputs/kfd_eputu
 ; write to stderr, for anything linked into the engine: under --serve-abi
 ; stdout carries binary Engine ABI frames only.
+%ifdef QWEN4
+; They keep r8 (the fd travels in it internally) and, like any call, clobber
+; rax, rcx, rdx, rsi, rdi and r11.
+kfd_eputs:
+    push    r8
+    mov     r8d, 2
+    call    put_fd
+    pop     r8
+    ret
+kfd_puts:
+    push    r8
+    mov     r8d, 1
+    call    put_fd
+    pop     r8
+    ret
+%else
 kfd_eputs:
     mov     r8d, 2
     jmp     put_fd
 kfd_puts:
     mov     r8d, 1
+%endif
 put_fd:                                     ; rdi = cstr, r8d = fd
     mov     rsi, rdi
     xor     edx, edx
@@ -925,11 +1046,26 @@ put_fd:                                     ; rdi = cstr, r8d = fd
     syscall
     ret
 
+%ifdef QWEN4
+kfd_eputu:
+    push    r8
+    mov     r8d, 2
+    call    putu_fd
+    pop     r8
+    ret
+kfd_putu:
+    push    r8
+    mov     r8d, 1
+    call    putu_fd
+    pop     r8
+    ret
+%else
 kfd_eputu:
     mov     r8d, 2
     jmp     putu_fd
 kfd_putu:
     mov     r8d, 1
+%endif
 putu_fd:                                    ; rdi = value, r8d = fd
     mov     rax, rdi
     lea     rsi, [numbuf + 31]
@@ -945,7 +1081,23 @@ putu_fd:                                    ; rdi = value, r8d = fd
     mov     rdi, rsi
     jmp     put_fd
 
+%ifdef QWEN4
+kfd_eputhex:
+    push    r8
+    mov     r8d, 2
+    call    puthex_fd
+    pop     r8
+    ret
 kfd_puthex:
+    push    r8
+    mov     r8d, 1
+    call    puthex_fd
+    pop     r8
+    ret
+puthex_fd:                                  ; rdi = value, r8d = fd
+%else
+kfd_puthex:
+%endif
     lea     rsi, [numbuf + 31]
     mov     byte [rsi], 0
     mov     rax, rdi
@@ -961,7 +1113,11 @@ kfd_puthex:
     dec     rsi
     mov     byte [rsi], '0'
     mov     rdi, rsi
+%ifdef QWEN4
+    jmp     put_fd
+%else
     jmp     kfd_puts
+%endif
 
 section .rodata
 hexdig: db "0123456789abcdef"

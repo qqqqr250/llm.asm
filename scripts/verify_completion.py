@@ -54,7 +54,7 @@ PROMPT = b'asm-llm> '
 BS = b'\x08 \x08'
 UP, DOWN = b'\x1b[A', b'\x1b[B'
 COMMANDS = ('/apt /bench /clear /clock /cryptotest /ctx /disks /fetch /greedy '
-            '/halt /help /install /max /more /new /nothink /pci /quit /reboot '
+            '/halt /help /install /keymap /max /more /new /nothink /pci /quit /reboot '
             '/reset /seed /stats /status /system /temp /think /tokens '
             '/top_k /top_p /turbo').split()
 
@@ -500,7 +500,7 @@ def main():
             verify_snapshot(capture_vga, 'VGA')
         if a.fb_colors:
             verify_snapshot(capture_fb, 'FB')
-        for prefix, full in [(b'/statu', b'/status'), (b'/gre', b'/greedy'), (b'/hel', b'/help'), (b'/b', b'/bench'), (b'/ma', b'/max')]:
+        for prefix, full in [(b'/statu', b'/status'), (b'/gre', b'/greedy'), (b'/hel', b'/help'), (b'/key', b'/keymap'), (b'/b', b'/bench'), (b'/ma', b'/max'), (b'/pc', b'/pci')]:
             step(prefix + b'\t', full, f'unique {prefix!r}')
             step(b'\t', b'', f'exact {full!r}')
             erase(len(full))
