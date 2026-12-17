@@ -2877,6 +2877,8 @@ net_http_rx:
     jnz     .clen_nonzero
     mov     byte [rel http_done], 1      ; Content-Length: 0 - no body follows
 .clen_nonzero:
+    call    net_now_ms                  ; headers count as progress for the idle timeout
+    mov     [rel http_last_ms], rax
     mov     ecx, [rel http_hdr_len]
     sub     ecx, r15d
     jbe     .done                       ; no body (or bogus offset)
@@ -3288,25 +3290,41 @@ net_fetch:
     js      .err_send
 
     call    net_now_ms
-    lea     r14, [rax + 20000]
+    mov     [rel http_last_ms], rax
+    ; Drain every queued RX frame before sleeping: one 1 ms sleep per packet
+    ; would cap a large download at ~1.4 MB/s.
 .wait_resp:
     call    net_poll_once
+    test    eax, eax
+    jz      .resp_idle
     cmp     byte [rel tcp_done], 0
     jne     .resp_done
     cmp     byte [rel http_done], 0
     jne     .resp_done
-    ; Body without Content-Length: finish after 2 s of silence.
-    cmp     dword [rel http_body_len], 0
-    je      .no_idle
+    jmp     .wait_resp
+.resp_idle:
+    cmp     byte [rel tcp_done], 0
+    jne     .resp_done
+    cmp     byte [rel http_done], 0
+    jne     .resp_done
     call    net_now_ms
     mov     rcx, [rel http_last_ms]
+    ; Idle limits: 2 s once an unknown-length body is flowing, 20 s while
+    ; waiting for headers or for progress on a Content-Length response (a
+    ; large download can legitimately take minutes).
+    cmp     dword [rel http_content_len], 0
+    jge     .idle_20
+    cmp     dword [rel http_body_len], 0
+    je      .idle_20
     add     rcx, 2000
     cmp     rax, rcx
     jae     .resp_done
-.no_idle:
-    call    net_now_ms
-    cmp     rax, r14
+    jmp     .idle_sleep
+.idle_20:
+    add     rcx, 20000
+    cmp     rax, rcx
     jae     .timeout
+.idle_sleep:
     mov     edi, 1000
     call    pit_delay_us
     jmp     .wait_resp
