@@ -3983,7 +3983,7 @@ completion_commands:
     dq cmd_bench, 6
     dq cmd_clear, 6
     dq cmd_clock, 6
-    dq cmd_cryptotest, 12
+    dq cmd_cryptotest, 11
     dq cmd_ctx, 4
     dq cmd_disks, 6
     dq cmd_fetch, 6
