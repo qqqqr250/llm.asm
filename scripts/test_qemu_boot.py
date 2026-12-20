@@ -10,8 +10,9 @@ QEMU boot smoke test for the asm-llm bare-metal OS (Phase 2), driven over serial
   sessions : check independent KV histories (requires CHAT_SESSIONS >= 2 build).
   samp     : check the sampling, /system and /stats commands (no generation).
   net      : NET=1 kernel (--kernel build/asm-llm-os-net.elf) on a virtio-net card (--nic
-             e1000 or rtl8139 for those cards) with QEMU user-mode networking: get a DHCP
-             lease and check the /net output.
+             e1000 or rtl8139 for those cards, usb for a CDC-ECM adapter on xHCI, which needs
+             QEMU 7.2 or newer) with QEMU user-mode networking: get a DHCP lease and check the
+             /net output.
   tlog     : TLOG=1 NET=1 kernel (--kernel build/asm-llm-os-tlog-net.elf): the same card, and
              /tlog send, /tlog load against tools/tokhost.py running here; checks the stored blob.
   model    : boot a synthetic fake model on an e1000 card with QEMU user-mode networking, then
@@ -53,6 +54,8 @@ NICS = {
     "virtio": ("virtio-net-pci", b"Card: virtio-net (PCI), link up"),
     "e1000": ("e1000", b"Card: Intel e1000 / 82574L (PCI), link up"),
     "rtl8139": ("rtl8139", b"Card: Realtek RTL8139 (PCI), link up"),
+    # usb-net before QEMU 7.2 holds back transmitted frames of 64 bytes or more, so DHCP fails
+    "usb": ("usb-net", b"Card: USB Ethernet (CDC-ECM), link up"),
 }
 
 
@@ -73,10 +76,14 @@ def build_cmd(a):
             cmd += ["-append", f'prompt="{a.prompt}" max_tokens={a.max_tokens} think=0 shutdown=1{raw}']
         elif a.mode in ("single", "sessions", "hist"):
             cmd += ["-append", f"max_tokens={a.max_tokens} print_tokens=1"]
-        elif a.mode in ("net", "tlog", "model"):
-            dev = "e1000" if a.mode == "model" else NICS[a.nic][0]
+        elif a.mode in ("net", "tlog"):
+            usb = a.nic == "usb"
+            cmd += ["-append", f"max_tokens={a.max_tokens}" + (" nic=usb" if usb else ""),
+                    "-netdev", "user,id=n0", *(["-device", "qemu-xhci"] if usb else []),
+                    "-device", f"{NICS[a.nic][0]},netdev=n0"]
+        elif a.mode == "model":
             cmd += ["-append", f"max_tokens={a.max_tokens}",
-                    "-netdev", "user,id=n0", "-device", f"{dev},netdev=n0"]
+                    "-netdev", "user,id=n0", "-device", "e1000,netdev=n0"]
     if a.mode in ("single", "sessions", "hist", "net", "tlog", "model"):
         cmd += [
             "-display", "none", "-no-reboot", "-monitor", "none", "-serial", "stdio",
@@ -548,7 +555,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("mode", choices=["banner", "gen", "single", "sessions", "samp", "hist", "net", "tlog", "model"])
     ap.add_argument("--kernel", default="build/asm-llm-os.elf")
-    ap.add_argument("--nic", choices=sorted(NICS), default="virtio", help="net / tlog modes: the PCI card QEMU provides")
+    ap.add_argument("--nic", choices=sorted(NICS), default="virtio", help="net / tlog modes: the network card QEMU provides")
     ap.add_argument("--model", default="models/qwen3-0.6b-q8_0.asmbin")
     ap.add_argument("--iso", help="boot this GRUB ISO instead of -kernel/-initrd (banner mode only)")
     ap.add_argument("--accel", choices=["kvm", "tcg", "whpx"], default="kvm")

@@ -38,7 +38,7 @@ OBJS := \
 	$(BUILD)/pretok.o \
 	$(BUILD)/math.o
 
-.PHONY: all clean test-hello test-gguf-cpu test-sampling test-prompt-file test-audit test-f16-sse2 test-sse2-parity test-sse2-westmere verify-sse2 test-prefill-repeat test-fusion test-splitk FORCE
+.PHONY: all clean test-hello test-gguf-cpu test-sampling test-prompt-file test-audit test-emu-audit test-f16-sse2 test-sse2-parity test-sse2-westmere verify-sse2 test-prefill-repeat test-fusion test-splitk FORCE
 
 all: $(BUILD)/asm-llm-gpu
 
@@ -118,6 +118,13 @@ test-audit:
 	python3 test_audit_sass.py
 	python3 test_check_sm120.py
 
+# The prompt kernels on the SM86 emulator (../../../tools/sass-toolchain/sm86_emu.py):
+# the scoreboard / latency audit over every instruction they execute, and the
+# same output in any CTA order. NumPy, no GPU; about two minutes.
+test-emu-audit: $(BUILD)/kernels_sm86.o
+	python3 -B -m unittest discover -s ../../../tools/sass-toolchain -p test_sm86_emu.py
+	python3 -B audit_emu.py $(BUILD)/kernels_sm86.o
+
 # binary16 conversions of the SSE2 build against F16C (all inputs when the CPU
 # has F16C; F16_SSE2_FULL=1 adds every one of the 2^32 binary32 inputs).
 $(BUILD)/test_f16_sse2.o: test_f16_sse2.asm $(SHARED)/f16_sse2.inc | $(BUILD)
@@ -159,6 +166,14 @@ test-sse2-westmere:
 verify-sse2:
 	$(MAKE) BUILD=$(VERIFY_SSE2_BUILD) SSE2=1 $(VERIFY_SSE2_BUILD)/asm-llm-gpu
 	python3 ../../../../scripts/check_isa.py --profile sse2 $(VERIFY_SSE2_BUILD)/asm-llm-gpu
+
+# The engine linked against the tracing NVRM (../../../tools/trace), which
+# records its launch stream without a GPU. Symbols are kept for cmp.py.
+$(BUILD)/trace_nvrm.o: ../../../tools/trace/trace_nvrm.asm | $(BUILD)
+	$(NASM) -Werror -f elf64 -o $@ $<
+
+$(BUILD)/asm-llm-gpu-trace: $(BUILD)/trace_nvrm.o $(OBJS)
+	$(LD) -static -nostdlib -z noexecstack -z muldefs -o $@ $^
 
 test-hello: $(BUILD)/nvrm.o | $(BUILD)
 	$(NASM) $(NASMFLAGS) -o $(BUILD)/test_hello.o test_hello.asm

@@ -344,7 +344,7 @@ greater than one. In single-session builds `/new` is an alias for `/clear`.
 | `/think` | Enable Qwen3 `<think>...</think>` reasoning mode |
 | `/nothink` | Disable reasoning mode (direct answers, default) |
 | `/tokens <text>` | Count the proposed prompt with the loaded tokenizer and current raw/think settings. Includes chat-template tokens in chat mode, before context-length clipping. Preserves history and pending `/more` continuation. |
-| `/net`, `/net ip=a.b.c.d gw=a.b.c.d`, `/net ip=dhcp`, `/net start`, `/net stop` | `NET=1` builds only: a bare `/net` shows the usage and the network state (started or stopped, address, gateway, and once up the card and its link); options change this machine's address (fixed, or `ip=dhcp`) or the gateway (ignored with DHCP); nothing is saved across a reboot, the boot options of the same names are only the defaults. `/net start` brings the card and the stack up and says what is wrong if it cannot; `/net stop` stops using it. Changing an address stops the network until `/net start` applies it (the card is not reset). `start` and `stop` can share a line with options |
+| `/net`, `/net ip=a.b.c.d gw=a.b.c.d`, `/net ip=dhcp`, `/net nic=usb|pci`, `/net start`, `/net stop` | `NET=1` builds only: a bare `/net` shows the usage and the network state (started or stopped, address, gateway, and once up the card and its link); options change this machine's address (fixed, or `ip=dhcp`), the gateway (ignored with DHCP) or the card choice (`nic=usb` skips the PCI cards and uses a USB Ethernet adapter, `nic=pci` goes back to them; after `/net stop` either one switches a card that is already up); nothing is saved across a reboot, the boot options of the same names are only the defaults. `/net start` brings the card and the stack up and says what is wrong if it cannot; `/net stop` stops using it. Changing an address stops the network until `/net start` applies it (the card is not reset). `start` and `stop` can share a line with options |
 | `/status` | Print one versioned JSON readiness record with the active core count and live chat context usage |
 | `/bench` | Reset KV-cache and run built-in latency/throughput benchmark prompt (ignores `/system`) |
 | `/tlog`, `/tlog dump`, `/tlog wrap`, `/tlog nowrap`, `/tlog clear` | `TLOG=1` builds only. A bare `/tlog` shows the usage and the state; any other unrecognised `/tlog ...` line shows the usage. Token log of the current session: how many tokens it holds (of its capacity), how many were recorded and how many were not, and whether it overwrites when full; or print the kept token ids, oldest first, as one comma separated line; or switch overwriting on or off (all sessions); or `/tlog clear`, which shows what the log holds and asks for `/tlog clear yes`, which empties the current session's log (its counts and full-ring notices start again; other sessions, and a copy on the `/tlog send` host, are not touched). See `tlog=` |
@@ -497,9 +497,9 @@ Pass via QEMU `-append "..."`, `make os-run CMDLINE='...'`, or `make os-iso CMDL
 
 ## Network (`NET=1`)
 
-`make os NET=1` (output `build/asm-llm-os-net.elf`, its own object directory) adds polled network drivers from `shared/net/` and the `/net` command. It is off by default; without it the kernel has none of its code or hooks, and the default kernel is unchanged (75,448 bytes). With `NET=1` the kernel file is 94,488 bytes (the stack, DHCP, the four drivers, and the card DMA rings and buffers in `.bss`). Nothing starts at boot, so boot is not slower: `/net start` brings the card and the stack up.
+`make os NET=1` (output `build/asm-llm-os-net.elf`, its own object directory) adds polled network drivers from `shared/net/` and the `/net` command. It is off by default; without it the kernel has none of its code or hooks, and the default kernel is unchanged (75,448 bytes). With `NET=1` the kernel file is 98,584 bytes (the stack, DHCP, the four drivers, and the card DMA rings and buffers in `.bss`). Nothing starts at boot, so boot is not slower: `/net start` brings the card and the stack up.
 
-Supported PCI cards: Realtek RTL8139, Intel e1000 (QEMU's `-device e1000`) and the 82574L, and virtio-net (legacy and modern, QEMU). The first card found is used; other cards and chip revisions are refused with a message. The address is fixed or from DHCP. Fixed: boot with `ip=192.168.1.200 gw=192.168.1.1`, or type `/net ip=192.168.1.200 gw=192.168.1.1` and then `/net start`. DHCP: boot with `ip=dhcp` or type `/net ip=dhcp`; address, mask and gateway then come from the server. The lease is renewed when something next uses the network, not in the background, and 02 does not answer ARP or ping while it is busy with something else.
+Supported PCI cards: Realtek RTL8168 / 8111 (10ec:8168; checked on one RTL8168G on real hardware: DHCP and the token log; other revisions not run), Realtek RTL8139, Intel e1000 (QEMU's `-device e1000`) and the 82574L, and virtio-net (legacy and modern, QEMU). The first card found is used; other cards and chip revisions are refused with a message. The address is fixed or from DHCP. Fixed: boot with `ip=192.168.1.200 gw=192.168.1.1`, or type `/net ip=192.168.1.200 gw=192.168.1.1` and then `/net start`. DHCP: boot with `ip=dhcp` or type `/net ip=dhcp`; address, mask and gateway then come from the server. The lease is renewed when something next uses the network, not in the background, and 02 does not answer ARP or ping while it is busy with something else.
 
 **Intel I217 / I218 / I219** (the onboard Ethernet port of most Intel desktops and laptops since 2013) is driven by `shared/net/drivers/i219.asm` and was checked on an I219-LM (8086:15bb); its driver is described in [shared/net/README.md](../shared/net/README.md). `make os NET=1 NIC_LOG=1` writes the driver's start-up steps to COM1. While the network is started, the prompt keeps answering ARP and ping.
 
@@ -662,10 +662,60 @@ The guest prefixes the JSON line with `LLM_STATUS `. Version 1 reports
 active model context. The probe strips the prefix. To run the integration
 test with synthetic weights, use `python3 scripts/test_os_status.py`.
 
+### Console regression tests
+
+From the repository root, run the keyboard and REPL tab completion
+regression suites without generating tokens:
+
+~~~bash
+make keyboard-check
+make completion-check
+make console-check
+~~~
+
+The combined target runs both suites sequentially, including
+BIOS VGA completion checks with serial and PS/2 input.
+
+The targets require Python 3, QEMU and a compatible Qwen3
+`.asmbin` model. KVM is the default accelerator.
+To run without access to `/dev/kvm`, use TCG:
+
+~~~bash
+make console-check CONSOLE_ACCEL=tcg
+~~~
+
+Override `MODEL` to select the model file and `CONSOLE_LOG_DIR`
+to select the raw serial log directory:
+
+~~~bash
+make console-check CONSOLE_ACCEL=tcg \
+    MODEL=models/qwen3-0.6b-q8_0.asmbin \
+    CONSOLE_LOG_DIR=build/console-logs
+~~~
+
+By default, logs are written to `$(BUILD)/console-logs`:
+
+- `keyboard.raw`
+- `completion-serial.raw`
+- `completion-ps2.raw`
+
+A failed test causes the corresponding Makefile target to fail.
+The combined target stops if the keyboard suite fails.
+
+The Makefile targets currently support `MODEL_ARCH=qwen3`.
+For additional test configurations, including UEFI framebuffer
+checks, use the individual scripts described below.
+
+Both scripts accept `--accel kvm` (default) or `--accel tcg`.
+
+GitHub Actions runs `console-check` with TCG in the Qwen3-0.6B
+Q8_0 smoke job, with a 10-minute step timeout.
+The console logs are included in the CI log artifacts.
+
 ### Keyboard layout verification
 
-The keyboard regression test requires QEMU with KVM
-acceleration. It uses QMP to inject keyboard events
+The keyboard regression test supports QEMU with KVM
+or TCG acceleration. It uses QMP to inject keyboard events
 and checks the exact UTF-8 serial echo.
 
 From the repository root:
@@ -737,7 +787,8 @@ make os FAST_Q8=1
 python3 scripts/verify_completion.py --model "$MODEL"
 ~~~
 
-Expected result: `RESULT: 35 checks passed`.
+A successful run reports the number of passed checks
+and exits with status 0.
 
 To test BIOS VGA with serial and PS/2 input:
 
@@ -761,8 +812,8 @@ python3 scripts/verify_completion.py --model "$MODEL" \
     --boot uefi --input ps2 --fb-colors
 ~~~
 
-Each graphical run expects 44 checks: 35 functional checks
-and 9 graphical checks.
+Each graphical run includes the functional checks
+and additional display-specific checks.
 
 The suite covers unique and ambiguous prefixes, exact and unknown
 commands, conditional commands, ordinary chat input, arguments,
@@ -772,7 +823,8 @@ input buffer.
 Graphical checks verify proposal placement, prompt colour,
 restored input and continued typing.
 
-The suite uses Python's standard library and QEMU/KVM.
+The suite uses Python's standard library and QEMU
+with KVM or TCG acceleration.
 UEFI tests require OVMF (default: `/usr/share/ovmf/OVMF.fd`).
 Pillow is not required.
 

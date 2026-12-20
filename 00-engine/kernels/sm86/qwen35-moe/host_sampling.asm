@@ -18,9 +18,17 @@ sample_mass:    resq 262144
 sample_ids:     resd 262144
 sample_history: resd 65536
 sample_seen:    resd 8192
+%ifndef BAREMETAL_BRIDGE
+sample_logit_sys: resq 1                ; cached sysmem logits: 0 = not tried yet, -1 = allocation failed
+%endif
 alignb 64
 sample_logit_buf: resd 262144           ; host-RAM copy of the logits (see sample_logits)
 section .text
+
+%ifndef BAREMETAL_BRIDGE
+; gpu_alloc flags (dense/nvrm.asm): sysmem | CPU mapping at the GPU VA | low VA | cached.
+SAMPLE_SYS_FLAGS equ 1|2|8|32
+%endif
 
 sampling_decimal:
     call next_option
@@ -103,11 +111,138 @@ sample_sift:
     mov [sample_heap+rax*8],rdx
     ret
 
+%ifdef RESIDENT_TOP2
+extern k_top2_pairs,k_top2_draw
+section .bss
+alignb 8
+resident_pairs: resq 1
+%ifdef RESIDENT_TRACE
+resident_seen: resb 1
+%endif
+section .text
+
+; The CLI distribution is immutable. The serving ABI changes it per request.
+init_resident_top2:
+    cmp byte [serve_abi_mode],0
+    jne .done
+    cmp byte [bench_mode],0
+    jne .done
+    cmp dword [sample_k],2
+    jne .done
+    cmp dword [sample_p],0x3f800000
+    jne .done
+    cmp dword [repeat_penalty],0x3f800000
+    jne .done
+    cmp qword [vocab],2
+    jb .done
+    cmp dword [temperature],0x39800000  ; [2^-12, 2^12]
+    jb .done
+    cmp dword [temperature],0x45800000
+    ja .done
+    mov edi,8192                     ; 256 sorted pairs, then private RNG state
+    mov esi,2|16
+    call gpu_alloc
+    test rax,rax
+    jz .done
+    mov [resident_pairs],rax
+    mov rdx,[rng_state]
+    mov [rax+4096],rdx
+    sfence
+.done:
+    ret
+
+; Replace both argmax passes inside the persistent graph, or append to prefill.
+emit_resident_top2:
+    mov dword [grid_y],1
+    mov dword [grid_z],1
+    ARG64_AT 0,[logits]
+    ARG64_AT 8,[resident_pairs]
+    ARG32_AT 16,[vocab]
+    OP_EX k_top2_pairs,256,128,32,1024
+    ARG64_AT 0,[resident_pairs]
+    mov rax,[ctrl]
+    add rax,0x300c
+    mov [args+8],rax
+    movss xmm0,[one]
+    divss xmm0,[temperature]
+    movss [args+16],xmm0
+    OP_EX k_top2_draw,1,256,32,1024
+    ret
+
+resident_result:
+    mov rdx,[ctrl]
+    mov eax,[rdx+0x300c]
+    cmp eax,-1
+    je .uncertain
+%ifdef RESIDENT_TRACE
+    cmp byte [resident_seen],0
+    jne .done
+    mov byte [resident_seen],1
+    push rax
+    lea rsi,[.msg]
+    mov edx,.done-.msg
+    mov edi,2
+    mov eax,1
+    syscall
+    pop rax
+    ret
+.msg: db 'resident top2 draw',10
+.done:
+%endif
+    ret
+.uncertain:
+    ; The kernel deliberately left its state unadvanced. Replay exactly once.
+    mov rdx,[resident_pairs]
+    mov rax,[rdx+4096]
+    mov [rng_state],rax
+    call sample_logits.cpu
+    mov rdx,[resident_pairs]
+    mov rcx,[rng_state]
+    mov [rdx+4096],rcx
+    sfence
+    ret
+%endif
+
 sample_logits:
+%ifdef RESIDENT_TOP2
+    cmp qword [resident_pairs],0
+    jne resident_result
+.cpu:
+%endif
     push r12
     push r13
     push r14
     push r15
+%ifndef BAREMETAL_BRIDGE
+    ; The copy engine writes the logits straight into cached system memory, so the
+    ; CPU reads them from RAM. Reading them back through the PCIe BAR ([stage]) cost
+    ; ~7 ms per token on Qwen4 (248320 logits), more than the decode step itself.
+    ; If the buffer cannot be allocated, fall back to [stage] below (tried once).
+    mov rdi,[sample_logit_sys]
+    cmp rdi,-1
+    je .stage
+    test rdi,rdi
+    jnz .dma
+    mov rdi,[vocab]
+    shl rdi,2
+    mov esi,SAMPLE_SYS_FLAGS
+    call gpu_alloc
+    test rax,rax
+    jnz .allocated
+    mov qword [sample_logit_sys],-1
+    jmp .stage
+.allocated:
+    mov [sample_logit_sys],rax
+    mov rdi,rax
+.dma:
+    mov rsi,[logits]
+    mov rdx,[vocab]
+    shl rdx,2
+    call gpu_dma_copy
+    mov r12,[sample_logit_sys]
+    jmp .loaded
+.stage:
+%endif
     mov rdi,[stage]
     mov rsi,[logits]
     mov rdx,[vocab]
@@ -137,6 +272,7 @@ sample_logits:
     jnz .copy
 .copy_done:
     lea r12,[sample_logit_buf]
+.loaded:
     mov r13d,[vocab]
     cmp dword [repeat_penalty],0x3f800000
     je .heap
